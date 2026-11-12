@@ -486,6 +486,8 @@ COMMIT;`,
 	// repair restart or recovery re-running the PR step treats it as inherited
 	// and never reverts later edits on the live PR.
 	`ALTER TABLE runs ADD COLUMN pr_text_applied_at INTEGER`,
+	`ALTER TABLE runs ADD COLUMN ci_rebase_review_head_sha TEXT`,
+	`ALTER TABLE runs ADD COLUMN ci_rebase_review_base_sha TEXT`,
 	`ALTER TABLE runs ADD COLUMN integration_destination TEXT`,
 	`ALTER TABLE step_results ADD COLUMN validation_stamp TEXT`,
 }
