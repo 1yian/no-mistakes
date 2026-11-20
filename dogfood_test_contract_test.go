@@ -80,10 +80,10 @@ func TestCIWorkflow_RetainsFullRaceSuiteAsBroadRegressionOwner(t *testing.T) {
 		if command.name != "go" || len(command.args) == 0 || command.args[0] != "test" {
 			continue
 		}
-		if slices.Contains(command.args, "-race") && slices.Contains(command.args, "-timeout=15m") &&
+		if slices.Contains(command.args, "-race") && slices.Contains(command.args, "-timeout=20m") &&
 			command.args[len(command.args)-1] == "./..." {
 			return
 		}
 	}
-	t.Fatalf("CI workflow must run go test -race -timeout=15m ./... on a non-Windows step as the broad regression owner; normalized commands: %#v", commands)
+	t.Fatalf("CI workflow must run go test -race -timeout=20m ./... on a non-Windows step as the broad regression owner; normalized commands: %#v", commands)
 }
