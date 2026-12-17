@@ -1880,7 +1880,7 @@ func newAxiRespondCmd() *cobra.Command {
 	cmd.Flags().StringVar(&runID, "run", "", "answer this run id directly, without resolving the current branch or worktree")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
 	cmd.Flags().StringVar(&findings, "findings", "", "comma-separated finding IDs to fix (with --action fix)")
-	cmd.Flags().StringVar(&ignoreReasons, "ignore-reasons", "", "JSON object mapping explicitly ignored Review IDs to private decision notes")
+	cmd.Flags().StringVar(&ignoreReasons, "ignore-reasons", "", "JSON object mapping explicitly ignored Review IDs to notes for this run’s Review fixer and reviewer only")
 	cmd.Flags().StringVar(&ignore, "ignore", "", "comma-separated finding IDs to decline (with --action fix); every finding the gate shows must be in --findings or --ignore unless an earlier round of this step already decided it, and a finding that round chose to fix cannot be declined")
 	cmd.Flags().StringVar(&instructions, "instructions", "", "guidance applied to selected findings; '-' reads stdin (exclusive with --instructions-file)")
 	cmd.Flags().StringVar(&instructionsFile, "instructions-file", "", "read fix guidance from a file (exclusive with --instructions)")

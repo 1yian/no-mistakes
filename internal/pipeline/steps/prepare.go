@@ -52,7 +52,7 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 			return err
 		}
 		if payload, err := os.ReadFile(marker); err == nil {
-			if string(payload) == key && (bun == nil || bun.installed()) {
+			if string(payload) == key && (bun == nil || (bun.key != "" && bun.installed())) {
 				sctx.Log("dependencies already prepared for this worktree")
 				return nil
 			}
@@ -113,6 +113,9 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 		sctx.Log(fmt.Sprintf("dependency preparation attempt completed in %s", time.Since(started).Round(time.Millisecond)))
 		if err := errors.Join(commandErr, cleanupErr, restoreErr); err != nil {
 			return err
+		}
+		if bun != nil && bun.key == "" {
+			return nil
 		}
 		if err := os.WriteFile(marker, []byte(key), 0o600); err != nil {
 			return fmt.Errorf("write preparation marker: %w", err)

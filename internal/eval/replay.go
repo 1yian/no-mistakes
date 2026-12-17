@@ -69,8 +69,10 @@ func Replay(ctx context.Context, store *Store, opts ReplayOptions) (Session, []E
 	if opts.Repeats <= 0 {
 		return Session{}, nil, fmt.Errorf("repeats must be at least 1")
 	}
-	if err := (config.ReviewFixPolicy{Rereview: opts.Rereview}).Validate(); err != nil {
-		return Session{}, nil, err
+	switch opts.Rereview {
+	case "", "full", config.DeltaErrorOnly:
+	default:
+		return Session{}, nil, fmt.Errorf("rereview must be full or %s", config.DeltaErrorOnly)
 	}
 	if err := opts.Candidate.Validate(); err != nil {
 		return Session{}, nil, err
@@ -262,8 +264,11 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		return evaluation
 	}
 	cfg.TrustedConfigSHA = c.TrustedConfigSHA
-	if session.Rereview != "" {
-		cfg.Review.Rereview = session.Rereview
+	switch session.Rereview {
+	case "full":
+		cfg.Review.Rereview = ""
+	case config.DeltaErrorOnly:
+		cfg.Review.Rereview = config.DeltaErrorOnly
 	}
 	cfg.Agent = candidate.Agent
 	cfg.Agents = []types.AgentName{candidate.Agent}
@@ -374,9 +379,14 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		return evaluation
 	}
 	evaluation.Status = "completed"
-	evaluation.DeltaReview = outcome.DeltaReview
+	evaluation.ReviewRoute = "full"
+	if outcome.DeltaReview {
+		evaluation.ReviewRoute = "delta"
+	} else if fixing && cfg.Review.Rereview == config.DeltaErrorOnly {
+		evaluation.ReviewRoute = "full_fallback"
+	}
 	evaluation.FindingsJSON = outcome.Findings
-	evaluation.FindingCount = findingCount(outcome.Findings)
+	evaluation.FindingCount = len(reportedFindings(outcome.Findings))
 	score := ScoreCandidate(c.Labels, outcome.Findings)
 	evaluation.TruePositive = score.TruePositive
 	evaluation.TruePositiveExact = score.TruePositiveExact
@@ -448,7 +458,7 @@ func replayRoundContext(p *paths.Paths, c Case, workDir string) (*db.DB, string,
 		}
 		if round.SelectedFindingIDs != nil {
 			source := stringValue(round.SelectionSource)
-			if err := database.SetRoundDecision(inserted.ID, round.SelectedFindingIDs, source, round.UserFindingsJSON, types.ResponseOriginUnknown, round.IgnoreReasons); err != nil {
+			if err := database.SetRoundDecision(inserted.ID, round.SelectedFindingIDs, source, round.UserFindingsJSON, types.ResponseOriginUnknown, nil); err != nil {
 				return fail(fmt.Errorf("restore captured gate decision: %w", err))
 			}
 		}
@@ -585,14 +595,6 @@ func (a *observedAgent) observeUsage(result *agent.Result) {
 	}
 	a.usage.Add(result.Usage)
 	a.freshInputTokens += agent.FreshInputTokens(result.Usage.InputTokens, result.Usage.CacheReadTokens+result.Usage.CacheCreationTokens)
-}
-
-func findingCount(raw string) int {
-	findings, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		return 0
-	}
-	return len(findings.Items)
 }
 
 func (s *Store) persistEvaluation(c Case, evaluation Evaluation) error {

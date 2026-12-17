@@ -117,6 +117,22 @@ func normalizeFindingsJSON(raw string, prefix string) string {
 	return normalizedRaw
 }
 
+func applyReviewDeclines(outstanding, gate string, declined, selected []string) string {
+	declined = excludeFindingIDs(declined, selected)
+	if len(declined) == 0 {
+		return outstanding
+	}
+	findings, err := types.ParseFindingsJSON(gate)
+	if err != nil {
+		return outstanding
+	}
+	identities := make(map[string]types.Finding, len(declined))
+	for _, item := range findings.Items {
+		identities[item.ID] = item
+	}
+	return excludeFindingsJSON(outstanding, retainFindingIDsByIdentity(outstanding, declined, identities))
+}
+
 func excludeFindingsJSON(raw string, ids []string) string {
 	if raw == "" || len(ids) == 0 {
 		return raw
@@ -711,15 +727,16 @@ func mergeOutstandingFindingsJSON(existingRaw, additionalRaw string, reviewedPat
 		merged.Disclosures = current.Disclosures
 	}
 	merged.WithdrawnFindings = nil
-	seen := make(map[string]bool, len(merged.Items))
-	for i := range merged.Items {
-		id := merged.Items[i].ID
-		if id != "" && !seen[id] {
+	seen := make(map[string]bool, len(merged.Items)+len(merged.Disclosures))
+	for _, group := range [][]types.Finding{merged.Items, merged.Disclosures} {
+		for i := range group {
+			id := group[i].ID
+			if id == "" || seen[id] {
+				id = nextFreeReviewFindingID(seen)
+				group[i].ID = id
+			}
 			seen[id] = true
-			continue
 		}
-		merged.Items[i].ID = nextFreeReviewFindingID(seen)
-		seen[merged.Items[i].ID] = true
 	}
 	encoded, err := types.MarshalFindingsJSON(merged)
 	if err != nil {

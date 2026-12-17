@@ -76,10 +76,6 @@ type approvalResponse struct {
 	// records, verified while the gate was still parked.
 	approvalOverride string
 	// ignoreFindingIDs is the validated decline list of a fix response. It is
-	// not dispatch input (the decline set is derived from the selection on
-	// read), but an accepted response that selects nothing still has to be
-	// recorded as a decision: without the list the executor cannot tell an
-	// explicit all-ignored response from a gate with nothing to decide.
 	ignoreFindingIDs []string
 }
 
@@ -365,9 +361,9 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 		e.mu.Unlock()
 		return RespondDispositions{}, fmt.Errorf("step mismatch: responding to %q but %q is awaiting approval", step, e.waitingStep)
 	}
-	if g := e.config.RequiredGate(); g != nil && step == g.StepName() && action != types.ActionFix && action != types.ActionAbort {
+	if g := e.config.RequiredGate(); g != nil && step == g.StepName() && action != types.ActionAbort {
 		e.mu.Unlock()
-		return RespondDispositions{}, &RespondRefusal{Message: "required gate must pass on the exact publication head", Help: "Fix and rerun this gate, or abort."}
+		return RespondDispositions{}, &RespondRefusal{Message: "required gate must pass on the exact publication head", Help: "Abort, correct the branch, and run the pipeline on the new head."}
 	}
 	obligation, err := e.db.CIRepairObligation(e.runID)
 	if err != nil {
@@ -516,6 +512,15 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 			e.mu.Unlock()
 			return RespondDispositions{}, err
 		}
+		if step == types.StepReview {
+			kept := excludeFindingIDs(split.Kept, restoredGateIDs)
+			chosen := earlierChosenToFixIDs(rounds, e.waitingFindings)
+			for _, id := range kept {
+				if !chosen[id] {
+					response.ignoreFindingIDs = append(response.ignoreFindingIDs, id)
+				}
+			}
+		}
 		_, _, _, normalized := normalizeFixSelection(e.waitingFindings, response, step == types.StepReview)
 		// Fixed keeps gate order: a restored finding takes its place in the
 		// gate's own order rather than ahead of the ones the response named.
@@ -618,6 +623,11 @@ func (e *Executor) Execute(ctx context.Context, run *db.Run, repo *db.Repo, work
 			sr, err := e.db.InsertCarriedStepResult(run.ID, carried[i])
 			if err != nil {
 				return e.failRun(run, repo, err, ctx)
+			}
+			if gate := e.config.RequiredGate(); e.deliveryRetry && gate != nil && step.Name() == gate.StepName() {
+				if err := e.db.RecordGateProof(run.ID, sr.ID, gate.ProofForHead(run.HeadSHA)); err != nil {
+					return e.failRun(run, repo, err, ctx)
+				}
 			}
 			stepRecords[step.Name()] = sr
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, step.Name(), string(sr.Status), "", "", sr.DurationMS)
@@ -724,6 +734,18 @@ func (e *Executor) planRetry(run *db.Run) (*RetryCheckpoint, error) {
 	if err != nil {
 		return nil, fmt.Errorf("retry run %s: %w", e.retrySource, err)
 	}
+	if gate := e.config.RequiredGate(); checkpoint.Delivery && gate != nil {
+		if run.HeadSHA != source.HeadSHA {
+			return nil, fmt.Errorf("retry run %s: required gate proof is for a different head", e.retrySource)
+		}
+		ok, err := e.db.HasGateProof(source.ID, gate.StepName(), gate.ProofForHead(run.HeadSHA), true)
+		if err != nil {
+			return nil, fmt.Errorf("retry run %s: check required gate proof: %w", e.retrySource, err)
+		}
+		if !ok {
+			return nil, fmt.Errorf("retry run %s: no completed required gate proof for %s", e.retrySource, run.HeadSHA)
+		}
+	}
 	for _, row := range checkpoint.Steps[checkpoint.Index+1:] {
 		if row.Status == types.StepStatusSkipped {
 			if e.skips == nil {
@@ -791,8 +813,7 @@ func (e *Executor) initializeRunScopes(runID string) {
 }
 
 type stepExecutionState struct {
-	ignoredIDs []string
-	fixing     bool
+	fixing bool
 	// skipFixExecution replays an already-completed fix round's review turn
 	// only, mirroring what the live loop sets alongside an answer. It exists so
 	// a recovered answer round can inherit its gate's fix-round context without
@@ -899,6 +920,13 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 	e.initializeRunScopes(run.ID)
 	e.crashRetryRecovered = true
 
+	var reviewPolicy config.ReviewFixPolicy
+	if gate.step.Name() == types.StepReview {
+		reviewPolicy, err = e.pinReviewFixPolicy(gate.stepResult.ID, reviewPolicy)
+		if err != nil {
+			return e.failRun(run, repo, err, ctx)
+		}
+	}
 	parkStart := time.Unix(*run.AwaitingAgentSince, 0)
 	duration := recoveredStepDuration(gate.stepResult)
 	completeRecoveredGate := func() error {
@@ -924,6 +952,7 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 		return e.executeRecoveredRemainder(ctx, run, repo, workDir, logDir, gate.index+1, false)
 	}
 	reconcileCtx := &StepContext{
+		ReviewPolicy: reviewPolicy,
 		Ctx:          ctx,
 		Run:          run,
 		Repo:         repo,
@@ -970,7 +999,7 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 	e.mu.Lock()
 	e.waiting = true
 	e.waitingStep = gate.step.Name()
-	e.waitingApprovalRefusal = approvalRefusal(gate.step.Name(), gate.findings)
+	e.waitingApprovalRefusal = reviewAwareApprovalRefusal(gate.step.Name(), gate.findings, reconcileCtx, gate.reviewedHeadSHA)
 	e.waitingApprovalVerify = e.approvalVerifier(gate.step, reconcileCtx)
 	e.waitingFindings = gate.findings
 	e.waitingStepResultID = gate.stepResult.ID
@@ -1121,6 +1150,9 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 				// remapped user-added finding from the outstanding set.
 				newSelectedIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
 				selectedOutstandingIDs = combineFindingIDLists(gate.selectedOutstandingIDs, newSelectedIDs)
+				if reviewPolicy.Rereview == config.DeltaErrorOnly {
+					outstandingFindings = applyReviewDeclines(outstandingFindings, gate.findings, response.ignoreFindingIDs, selectedOutstandingIDs)
+				}
 			}
 			if dbErr := e.db.StartStepFixRound(gate.stepResult.ID, e.autoFixLimit(gate.step.Name())); dbErr != nil {
 				return e.failRun(run, repo, fmt.Errorf("mark recovered step %s fixing: %w", gate.step.Name(), dbErr), ctx)
@@ -1128,7 +1160,6 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusFixing), "", "", nil)
 			state.fixing = true
 			state.previousFindings = merged
-			state.ignoredIDs = response.ignoreFindingIDs
 			state.deferredFindings = excludeFindingsJSON(gate.findings, findingIDList(selected))
 			state.outstandingFindings = outstandingFindings
 			state.selectedOutstandingIDs = selectedOutstandingIDs
@@ -1354,10 +1385,40 @@ func recoveredLogPath(step *db.StepResult) string {
 }
 
 func (e *Executor) autoFixLimit(stepName types.StepName) int {
-	if e.config == nil || (e.deliveryRetry && stepName == types.StepCI) {
+	if gate := e.config.RequiredGate(); e.config == nil || (e.deliveryRetry && stepName == types.StepCI) || (gate != nil && gate.StepName() == stepName) {
 		return 0
 	}
 	return e.config.AutoFixLimit(stepName)
+}
+
+func (e *Executor) pinReviewFixPolicy(stepID string, fallback config.ReviewFixPolicy) (config.ReviewFixPolicy, error) {
+	if e.config == nil {
+		return fallback, nil
+	}
+	payload, _ := json.Marshal(fallback)
+	pinned, err := e.db.PinReviewFixPolicy(stepID, string(payload))
+	if err != nil {
+		return fallback, err
+	}
+	var saved *config.ReviewFixPolicy
+	if err := json.Unmarshal([]byte(pinned), &saved); err != nil || saved == nil || saved.Validate() != nil {
+		return fallback, fmt.Errorf("invalid pinned Review fix policy")
+	}
+	return *saved, nil
+}
+
+func reviewAwareApprovalRefusal(step types.StepName, findings string, sctx *StepContext, candidate string) string {
+	if reason := approvalRefusal(step, findings); reason != "" {
+		return reason
+	}
+	if step == types.StepReview && sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
+		parsed, err := types.ParseFindingsJSON(findings)
+		scope := parsed.ReviewCoverageScope
+		if err != nil || scope == nil || scope.Version != 1 || scope.RunID != sctx.Run.ID || scope.StepResultID != sctx.StepResultID || candidate == "" || candidate != sctx.Run.HeadSHA || scope.HeadSHA != candidate || scope.RunBaseSHA != sctx.Run.BaseSHA || scope.TrustedConfigSHA != sctx.Config.TrustedConfigSHA || !ReviewedPathsCoverReviewable(parsed.ReviewedPaths, scope.Paths) {
+			return "cannot approve Review without complete coverage of the current head"
+		}
+	}
+	return ""
 }
 
 // executeStep runs a single step with approval coordination.
@@ -1378,22 +1439,14 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 			limit = e.config.Review.MaxFixRounds
 			reviewPolicy = e.config.Review.ReviewFixPolicy
 		}
-		if e.config != nil {
-			payload, _ := json.Marshal(reviewPolicy)
-			pinned, err := e.db.PinReviewFixPolicy(sr.ID, string(payload))
-			if err != nil {
-				return false, "", err
-			}
-			var saved *config.ReviewFixPolicy
-			if err := json.Unmarshal([]byte(pinned), &saved); err != nil || saved == nil || saved.Validate() != nil {
-				return false, "", fmt.Errorf("invalid pinned Review fix policy")
-			}
-			reviewPolicy = *saved
+		var err error
+		reviewPolicy, err = e.pinReviewFixPolicy(sr.ID, reviewPolicy)
+		if err != nil {
+			return false, "", err
 		}
 		if err := e.db.PinReviewMaxFixRounds(sr.ID, limit); err != nil {
 			return false, "", err
 		}
-		var err error
 		maxReviewFixRounds, err = e.reviewFixRoundLimit(sr.ID)
 		if err != nil {
 			return false, "", err
@@ -1732,6 +1785,7 @@ rounds:
 		}
 		reviewStartingHeadSHA := run.HeadSHA
 		sctx.ReviewStartingHeadSHA = reviewStartingHeadSHA
+		sctx.ReviewFollowingFix = reviewFixRounds > 0
 		outcome, err := e.executeWithCrashRetry(step, sctx, &crashRetriesRemaining)
 		if stepName == types.StepCI && e.ciMonitorLifecycle != nil {
 			e.ciMonitorLifecycle(run.ID, false)
@@ -1825,10 +1879,6 @@ rounds:
 					writeLog(fmt.Sprintf("answers retracted finding %s: %s", w.ID, safeurl.RedactText(reason)))
 				}
 			}
-			if outcome.DeltaReview {
-				outstandingFindings = excludeFindingsJSON(outstandingFindings, excludeFindingIDs(state.ignoredIDs, selectedOutstandingIDs))
-			}
-			state.ignoredIDs = nil
 			outstandingFindings = resolveVerifiedFindingsJSON(outstandingFindings, pendingVerificationIDs, outcome.ReviewedPaths, outcome.ReviewablePaths, verificationFindings)
 			pendingVerificationIDs = retainFindingIDs(outstandingFindings, pendingVerificationIDs)
 			selectedOutstandingIDs = retainFindingIDs(outstandingFindings, selectedOutstandingIDs)
@@ -1887,7 +1937,7 @@ rounds:
 			inserted, dbErr = e.db.InsertStepRoundWithRepair(sr.ID, roundNum, roundTrigger, findingsPtr, fixSummaryPtr, outcome.RepairPublished, roundDuration)
 		}
 		if dbErr != nil {
-			if maxReviewFixRounds > 0 || outcome.DeltaReview {
+			if maxReviewFixRounds > 0 || reviewPolicy.Rereview == config.DeltaErrorOnly {
 				return false, "", fmt.Errorf("persist bounded Review round: %w", dbErr)
 			}
 			currentRoundID = roundInsertID(currentRoundID, inserted, dbErr)
@@ -1907,7 +1957,7 @@ rounds:
 		// This runs before the NeedsApproval check so that all severity
 		// levels (including "info") get a chance at automatic fixing.
 		autoFixable := outcome.AutoFixable
-		if outcome.DeltaReview && (hasAskUserFindingsJSON(effectiveFindings) || len(pendingVerificationIDs) > 0) {
+		if reviewPolicy.Rereview == config.DeltaErrorOnly && (sctx.Fixing || sctx.ReviewFollowingFix) && (hasAskUserFindingsJSON(effectiveFindings) || len(pendingVerificationIDs) > 0) {
 			autoFixable = false
 		}
 		if stepName.IsCustomGate() {
@@ -1984,7 +2034,7 @@ rounds:
 			e.mu.Lock()
 			e.waiting = true
 			e.waitingStep = stepName
-			e.waitingApprovalRefusal = approvalRefusal(stepName, effectiveFindings)
+			e.waitingApprovalRefusal = reviewAwareApprovalRefusal(stepName, effectiveFindings, sctx, reviewApprovedHeadSHA)
 			e.waitingApprovalVerify = e.approvalVerifier(step, sctx)
 			e.waitingFindings = effectiveFindings
 			e.waitingStepResultID = sr.ID
@@ -2090,7 +2140,6 @@ rounds:
 				sctx.SkipFixExecution = false
 				selectedFindings, mergedFindings, normalizedOutstanding, selectedForPersistence := normalizeFixSelection(effectiveFindings, response, carryFindings)
 				sctx.PreviousFindings = mergedFindings
-				state.ignoredIDs = response.ignoreFindingIDs
 				sctx.DeferredFindings = excludeFindingsJSON(effectiveFindings, findingIDList(selectedFindings))
 				if carryFindings {
 					// APPEND-ONLY: the selection is additionally handed to the fixer
@@ -2103,6 +2152,9 @@ rounds:
 					newPendingIDs := combineSelectedFindingIDs(response.findingIDs, selectedForPersistence)
 					pendingVerificationIDs = combineFindingIDLists(pendingVerificationIDs, newPendingIDs)
 					selectedOutstandingIDs = combineFindingIDLists(selectedOutstandingIDs, newPendingIDs)
+					if reviewPolicy.Rereview == config.DeltaErrorOnly {
+						outstandingFindings = applyReviewDeclines(outstandingFindings, effectiveFindings, response.ignoreFindingIDs, selectedOutstandingIDs)
+					}
 				}
 				nextTrigger = "auto_fix"
 				e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, stepName, string(types.StepStatusFixing), "", "", nil)

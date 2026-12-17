@@ -43,10 +43,12 @@ findings:
 			omitted = true
 			continue
 		}
-		for _, pattern := range sctx.Config.ProtectedPaths {
-			if matchIgnorePattern(name, pattern) {
-				omitted = true
-				continue findings
+		for _, patterns := range [][]string{sctx.Config.ProtectedPaths, sctx.Config.TrustedIgnorePatterns} {
+			for _, pattern := range patterns {
+				if matchIgnorePattern(name, pattern) {
+					omitted = true
+					continue findings
+				}
 			}
 		}
 		if files[name] == nil {

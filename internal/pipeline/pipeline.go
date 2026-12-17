@@ -30,21 +30,22 @@ var ErrParkedAtShutdown = errors.New("run left parked at an approval gate by dae
 
 // StepContext provides shared resources to pipeline steps during execution.
 type StepContext struct {
-	ReviewPolicy     config.ReviewFixPolicy
-	Ctx              context.Context
-	Run              *db.Run
-	Repo             *db.Repo
-	WorkDir          string
-	GateDir          string
-	Agent            agent.Agent
-	Config           *config.Config
-	ForgeContext     *forgecontext.Context
-	DB               *db.DB
-	Log              func(string) // discrete log line (newline-terminated, user-visible + file)
-	LogChunk         func(string) // raw streaming chunk (user-visible + file)
-	LogFile          func(string) // file-only log callback (not shown to user)
-	Fixing           bool         // true when re-executing after a "fix" action
-	SkipFixExecution bool         // replay an already-completed fix round's review turn only
+	ReviewPolicy       config.ReviewFixPolicy
+	ReviewFollowingFix bool
+	Ctx                context.Context
+	Run                *db.Run
+	Repo               *db.Repo
+	WorkDir            string
+	GateDir            string
+	Agent              agent.Agent
+	Config             *config.Config
+	ForgeContext       *forgecontext.Context
+	DB                 *db.DB
+	Log                func(string) // discrete log line (newline-terminated, user-visible + file)
+	LogChunk           func(string) // raw streaming chunk (user-visible + file)
+	LogFile            func(string) // file-only log callback (not shown to user)
+	Fixing             bool         // true when re-executing after a "fix" action
+	SkipFixExecution   bool         // replay an already-completed fix round's review turn only
 	// EvalReplay marks a review driven directly by `eval replay` rather than by
 	// the executor. Replay scores the review's findings against captured gold
 	// and never consumes the reviewed_paths certification, so ReviewStep skips

@@ -305,7 +305,7 @@ func newEvalRunCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&cases, "cases", "", "case set: all, labeled (finding-level gold), diversified (official gold-only holdout), or tune")
 	cmd.Flags().StringVar(&candidateRaw, "candidate", "", eval.CandidateUsage())
-	cmd.Flags().StringVar(&rereview, "rereview", "", "override the captured review policy for this replay only (delta_error_only)")
+	cmd.Flags().StringVar(&rereview, "rereview", "", "override the captured rereview policy for this replay only (full or delta_error_only)")
 	cmd.Flags().IntVar(&repeats, "repeats", 3, "replays per case (minimum 1)")
 	_ = cmd.MarkFlagRequired("cases")
 	_ = cmd.MarkFlagRequired("candidate")

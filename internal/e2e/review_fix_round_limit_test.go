@@ -593,7 +593,7 @@ func TestDeltaReviewJourney(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX gate commands")
 	}
-	for _, mode := range []string{"green", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "bun"} {
+	for _, mode := range []string{"green", "fallback", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "bun", "bun-failure", "delivery-retry"} {
 		t.Run(mode, func(t *testing.T) {
 			agent := fixRoundLimitScenario(t, true)
 			raw, err := os.ReadFile(agent)
@@ -614,6 +614,15 @@ func TestDeltaReviewJourney(t *testing.T) {
           severity: warning
           file: other.txt
           description: "Deliberate fallback"`, 1)
+			if mode == "green" {
+				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, `new: "fixed\nend\n"
+      - path: excluded.txt
+        old: "private fixture before"
+        new: "private fixture after"`, 1)
+			}
+			if mode == "fallback" {
+				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, "new: "+fmt.Sprintf("%q", "fixed\n"+strings.Repeat("large follow-up ", 3000)+"\nend\n"), 1)
+			}
 			if mode == "bun" {
 				scenario = strings.Replace(scenario, `old: "end\n"`, `old: "end\n"
         new: "fixed\nend\n"
@@ -648,7 +657,7 @@ func TestDeltaReviewJourney(t *testing.T) {
 			}
 			prepare := ""
 			installTrace := filepath.Join(t.TempDir(), "installs")
-			if mode == "bun" {
+			if strings.HasPrefix(mode, "bun") {
 				h.CommitChange("main", ".gitignore", "node_modules/\n", "ignore dependencies")
 				h.CommitChange("main", "package.json", "{}\n", "manifest")
 				h.CommitChange("main", "bun.lock", "old-lock\n", "lock")
@@ -661,13 +670,20 @@ mkdir -p "$BUN_INSTALL_CACHE_DIR" node_modules
 cp bun.lock node_modules/installed
 echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 `
+				if mode == "bun-failure" {
+					probe += "echo first-install-failure >&2\nexit 42\n"
+				}
 				if err := os.WriteFile(filepath.Join(h.BinDir, "bun"), []byte(probe), 0755); err != nil {
 					t.Fatal(err)
 				}
 				fast = "cmp bun.lock node_modules/installed"
 				full = fast
 			}
-			h.setTrustedConfig(prepare+fmt.Sprintf(`allow_repo_commands: true
+			ignore := ""
+			if mode == "green" {
+				ignore = "ignore_patterns: [excluded.txt]\n"
+			}
+			h.setTrustedConfig(ignore+prepare+fmt.Sprintf(`allow_repo_commands: true
 no_ci: true
 review:
   rereview: delta_error_only
@@ -694,13 +710,39 @@ gates:
 			t.Setenv("FAKEAGENT_GH_MODE", "fork-pr")
 			t.Setenv("FAKEAGENT_GH_LOG", ghLog)
 			t.Setenv("FAKEAGENT_GH_PARENT", "example/no-mistakes")
+			if mode == "delivery-retry" {
+				original := filepath.Join(t.TempDir(), "gh")
+				if err := os.Symlink(h.FakeAgent, original); err != nil {
+					t.Fatal(err)
+				}
+				stub := filepath.Join(h.BinDir, "gh")
+				if err := os.Remove(stub); err != nil {
+					t.Fatal(err)
+				}
+				attempt := filepath.Join(t.TempDir(), "first-attempt")
+				script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "${1-} ${2-}" = 'pr create' ] && [ ! -f '%s' ]; then
+  touch '%s'
+  echo 'transient PR failure' >&2
+  exit 1
+fi
+exec '%s' "$@"
+`, attempt, attempt, original)
+				if err := os.WriteFile(stub, []byte(script), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if out, err := h.Run("init", "--fork-url", fork); err != nil {
 				t.Fatalf("init: %v %s", err, out)
 			}
 			branch := "feature/delta-" + mode
 			h.startFeature(branch)
 			h.CommitChange(branch, "other.txt", "deliberate\n", "fallback")
-			h.CommitChange(branch, ".no-mistakes.yaml", prepare+format+"review:\n  fix_check: exit 73\n", "untrusted check")
+			if mode == "green" {
+				h.CommitChange(branch, "excluded.txt", "private fixture before\n", "add ignored fixture")
+			}
+			h.CommitChange(branch, ".no-mistakes.yaml", ignore+prepare+format+"review:\n  fix_check: exit 73\n", "untrusted check")
 			if out, err := h.Run("axi", "run", "--intent", "Fix the broken service"); err != nil || !strings.Contains(out, "broken-service") {
 				t.Fatalf("initial gate: %v %s", err, out)
 			}
@@ -709,13 +751,39 @@ gates:
 				t.Fatal("reason for a selected item accepted")
 			}
 			out, err := h.Run(append(respond, `{"settled":"private fallback rationale"}`)...)
+			if mode == "bun-failure" {
+				run := h.WaitForRun(branch, 120*time.Second)
+				installs, readErr := os.ReadFile(installTrace)
+				log, _ := h.Run("axi", "logs", "--step", "review", "--full")
+				if readErr != nil || len(strings.Fields(string(installs))) != 1 || run.Status != types.RunFailed || h.fixerTurns() != 0 || !strings.Contains(log, "first-install-failure") {
+					t.Fatalf("failed warm install must surface once, before invoking the fixer: state=%s installs=%q log=%s", run.Status, installs, log)
+				}
+				return
+			}
 			if h.fixerTurns() != 1 {
 				t.Fatalf("wanted one fix: %v %s", err, out)
 			}
+			var usedDelta bool
 			for _, inv := range h.AgentInvocations() {
-				if strings.Contains(inv.Prompt, fixRoundLimitFixerMarker) && (!strings.Contains(inv.Prompt, `anchor "service.txt":1 "broken service"`) || !strings.Contains(inv.Prompt, "private fallback rationale")) {
+				fixer := strings.Contains(inv.Prompt, fixRoundLimitFixerMarker)
+				reviewer := strings.Contains(inv.Prompt, "Review the code changes and return structured findings")
+				if fixer && (!strings.Contains(inv.Prompt, `anchor "service.txt":1 "broken service"`) || !strings.Contains(inv.Prompt, "private fallback rationale")) {
 					t.Fatal("fixer did not get exact context and private ignore note")
 				}
+				if !fixer && !reviewer && strings.Contains(inv.Prompt, "private fallback rationale") {
+					t.Fatal("Review ignore note reached another step's agent")
+				}
+				if reviewer && strings.Contains(inv.Prompt, "Delta-first re-review (") {
+					usedDelta = true
+					_, data, _ := strings.Cut(inv.Prompt, "Current base-to-head change counts")
+					data, _, _ = strings.Cut(data, "Previous rounds")
+					if !strings.Contains(data, "+fixed") || strings.Contains(data, "excluded.txt") || strings.Contains(data, "private fixture") {
+						t.Fatal("delta patch or stats did not match the trusted reviewable scope")
+					}
+				}
+			}
+			if (mode == "green" && !usedDelta) || (mode == "fallback" && usedDelta) {
+				t.Fatalf("wrong review route for %s: delta=%t", mode, usedDelta)
 			}
 			trace, readErr := os.ReadFile(events)
 			if readErr != nil {
@@ -728,6 +796,21 @@ gates:
 				if len(calls) != 2 || calls[0] != "fast" || !strings.Contains(axiStatus(t, h), want) {
 					t.Fatalf("Review must stay parked on %q: %s %s", want, trace, out)
 				}
+				if mode == "omitted" {
+					for i := 0; i < 2; i++ {
+						if reply, err := h.Run("axi", "respond", "--action", "approve"); err == nil || !strings.Contains(reply, "complete coverage") {
+							t.Fatalf("uncovered head accepted by approval: %v %s", err, reply)
+						}
+						if i == 0 {
+							if reply, err := h.Run("daemon", "restart", "--force"); err != nil {
+								t.Fatalf("restart parked daemon: %v %s", err, reply)
+							}
+						}
+					}
+				}
+				if status := axiStatus(t, h); strings.Contains(status, "Deliberate fallback") {
+					t.Fatalf("declined finding retained after fix dispatch: %s", status)
+				}
 				if mode == "same-file" {
 					if reply, err := h.Run("axi", "respond", "--action", "fix", "--findings", "broken-service"); err == nil || !strings.Contains(reply, "fix_rounds_exhausted") {
 						t.Fatalf("exhausted budget not enforced: %s", reply)
@@ -739,14 +822,38 @@ gates:
 				t.Fatalf("wanted one focused and one full check at same commit: %s %s", trace, out)
 			}
 			if mode == "full-failure" {
-				for _, action := range []string{"approve", "skip"} {
-					if answer, err := h.Run("axi", "respond", "--action", action); err == nil || !strings.Contains(answer, "required gate") {
+				for _, action := range []string{"approve", "skip", "fix"} {
+					args := []string{"axi", "respond", "--action", action}
+					if action == "fix" {
+						args = append(args, "--add-finding", `{"description":"Repair the complete check","severity":"error","action":"auto-fix"}`)
+					}
+					if answer, err := h.Run(args...); err == nil || !strings.Contains(answer, "required gate") {
 						t.Fatalf("failed full gate accepted %s: %s", action, answer)
 					}
 				}
 				return
 			}
 			run := h.WaitForRun(branch, 120*time.Second)
+			if mode == "delivery-retry" {
+				if run.Status != types.RunFailed || !strings.Contains(deref(run.Error), "transient PR failure") {
+					t.Fatalf("expected transient PR failure after the full gate: %s %v %s", run.Status, err, out)
+				}
+				if reply, err := h.runGit(t.Context(), h.WorkDir, "fetch", forkDir, branch); err != nil {
+					t.Fatalf("fetch published head: %v %s", err, reply)
+				}
+				if reply, err := h.runGit(t.Context(), h.WorkDir, "merge", "--ff-only", "FETCH_HEAD"); err != nil {
+					t.Fatalf("adopt published head: %v %s", err, reply)
+				}
+				if reply, err := h.Run("axi", "retry", "--run", run.ID); err != nil {
+					t.Fatalf("retry delivery: %v %s", err, reply)
+				}
+				retried := h.WaitForRun(branch, 120*time.Second)
+				checks, readErr := os.ReadFile(events)
+				if readErr != nil || retried.ID == run.ID || retried.Status != types.RunCompleted || retried.HeadSHA != run.HeadSHA || retried.PRURL == nil || string(checks) != string(trace) {
+					t.Fatalf("retry must publish the same head without repeating validation: %s %v %s", retried.Status, readErr, checks)
+				}
+				return
+			}
 			if mode == "post-format" {
 				if run.Status != types.RunFailed || !strings.Contains(deref(run.Error), "required gate") {
 					t.Fatalf("published after formatting: %s %s", run.Status, out)

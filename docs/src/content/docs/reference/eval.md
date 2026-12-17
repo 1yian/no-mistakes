@@ -145,7 +145,7 @@ no-mistakes eval run \
   --repeats 3
 ```
 
-Add `--rereview delta_error_only` to replay the delta-first policy against captured fix rounds. This distinguishes the policy in the candidate name without changing the case or enabling it in the repository. Initial reviews remain full. Check `delta_review` in each saved evaluation: incomplete provenance or an unsuitable patch falls back to full. Replays skip the fixer and coverage completion, so they measure reviewer output, not fix quality or gate behavior. Disclosed findings count in scoring.
+Run the same pinned case set and repeat count with `--rereview full` for a full-review control and `--rereview delta_error_only` for delta-first review. Omitting the flag uses the captured policy. The override changes the candidate label without changing the case or enabling the policy in the repository. Initial reviews remain full. Saved evaluations and `eval report` distinguish `full`, `delta`, and `full_fallback` (for example, an unsuitable patch). Replays skip the fixer and coverage completion, so they measure reviewer output, not fix quality or gate behavior. Disclosed findings count in scoring and can be adjudicated without recording an operator decline.
 
 A candidate is `agent,model=<model>[,effort=<level>]`. The fields are the same harness-neutral knobs [`agent_config`](/no-mistakes/reference/global-config/#agent_config) exposes to the pipeline, and they resolve through the same per-harness mapping, so a candidate can express exactly what a real run can. `model` is mandatory - a comparison that inherited whatever default the harness happened to resolve would not be reproducible - while `effort` is optional and one of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 

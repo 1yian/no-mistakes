@@ -27,7 +27,6 @@ import (
 // the findings and human-decision evidence needed by the MVP but no logs,
 // prompts, remote URLs, or agent session identities.
 type sourceRound struct {
-	IgnoreReasons      *string `json:"ignore_reasons,omitempty"`
 	ID                 string  `json:"id"`
 	StepName           string  `json:"step_name,omitempty"`
 	Round              int     `json:"round"`
@@ -44,8 +43,7 @@ type sourceRound struct {
 
 func portableRound(round *db.StepRound, stepName types.StepName) sourceRound {
 	return sourceRound{
-		IgnoreReasons: round.IgnoreReasons,
-		ID:            round.ID, StepName: string(stepName), Round: round.Round, Trigger: round.Trigger,
+		ID: round.ID, StepName: string(stepName), Round: round.Round, Trigger: round.Trigger,
 		FindingsJSON: round.FindingsJSON, ReviewedHeadSHA: round.ReviewedHeadSHA,
 		UserFindingsJSON: round.UserFindingsJSON, SelectedFindingIDs: round.SelectedFindingIDs,
 		SelectionSource: round.SelectionSource, FixSummary: round.FixSummary,
@@ -850,7 +848,7 @@ func findingIndex(round *db.StepRound) map[string]types.Finding {
 		return index
 	}
 	if round.FindingsJSON != nil {
-		for _, finding := range parseFindingItems(*round.FindingsJSON) {
+		for _, finding := range reportedFindings(*round.FindingsJSON) {
 			if id := strings.TrimSpace(finding.ID); id != "" {
 				index[id] = finding
 			}

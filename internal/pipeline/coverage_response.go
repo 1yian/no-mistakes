@@ -83,6 +83,31 @@ func RetainedReviewCoverage(round *db.StepRound, run *db.Run, stepID, trusted st
 	return findings, nil
 }
 
+func ReviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool {
+	allowed := make(map[string]bool, len(reviewablePaths))
+	for _, candidate := range reviewablePaths {
+		normalized := normalizeCoveredPath(candidate)
+		if normalized == "" {
+			return false
+		}
+		allowed[normalized] = true
+	}
+	covered := make(map[string]bool, len(reviewedPaths))
+	for _, reviewed := range reviewedPaths {
+		normalized := normalizeCoveredPath(reviewed)
+		if normalized == "" || !allowed[normalized] {
+			return false
+		}
+		covered[normalized] = true
+	}
+	for candidate := range allowed {
+		if !covered[candidate] {
+			return false
+		}
+	}
+	return true
+}
+
 func validCoverageRecordShape(findings types.Findings) bool {
 	scope := findings.ReviewCoverageScope
 	if len(findings.Items) != 0 || scope == nil || scope.Version != 1 || scope.RunID == "" || scope.StepResultID == "" || scope.HeadSHA == "" || scope.RunBaseSHA == "" || scope.BaseSHA == "" || scope.TrustedConfigSHA == "" || len(scope.Paths) == 0 {

@@ -171,38 +171,10 @@ func hasBlockingFindings(items []Finding) bool {
 	return false
 }
 
-// reviewedPathsCoverReviewable reports whether reviewedPaths (a review turn's
-// self-reported coverage) exactly covers reviewablePaths. Comparison is by
-// cleaned path so "./x" and "x" match.
-func reviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool {
-	allowed := make(map[string]bool, len(reviewablePaths))
-	for _, candidate := range reviewablePaths {
-		normalized := normalizeReviewedPath(candidate)
-		if normalized == "" {
-			return false
-		}
-		allowed[normalized] = true
-	}
-	covered := make(map[string]bool, len(reviewedPaths))
-	for _, reviewed := range reviewedPaths {
-		normalized := normalizeReviewedPath(reviewed)
-		if normalized == "" || !allowed[normalized] {
-			return false
-		}
-		covered[normalized] = true
-	}
-	for candidate := range allowed {
-		if !covered[candidate] {
-			return false
-		}
-	}
-	return true
-}
-
 // uncoveredReviewablePaths returns the reviewable paths that no reviewed_paths
 // entry covers, in reviewable order. Out-of-scope entries cannot cover
 // anything, so they are ignored here; the strict
-// reviewedPathsCoverReviewable check still fails the round for them.
+// coverage check still fails the round for them.
 func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string) []string {
 	covered := make(map[string]bool, len(reviewedPaths))
 	for _, reviewed := range reviewedPaths {
@@ -219,7 +191,7 @@ func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string) []string 
 
 // hasInvalidReviewedPath reports whether a coverage record contains an entry
 // that does not normalize to a path at all (empty, whitespace, or "."). Such
-// an entry is invalid coverage evidence: reviewedPathsCoverReviewable fails on
+// an entry is invalid coverage evidence: the coverage check fails on
 // it, so the round can only park, and no further review can cure it.
 func hasInvalidReviewedPath(reviewedPaths []string) bool {
 	for _, reviewed := range reviewedPaths {
@@ -238,7 +210,7 @@ func hasInvalidReviewedPath(reviewedPaths []string) bool {
 // An entry that does not normalize to a path is kept, not folded away: it is
 // invalid coverage evidence, and dropping it would let the completion turn
 // launder the invalidity out of the union and certify a record that never had
-// positive coverage. Keeping one such entry makes reviewedPathsCoverReviewable
+// positive coverage. Keeping one such entry makes the coverage check
 // keep failing on the union, so the round parks with it named.
 func mergeReviewedPaths(first, second []string) []string {
 	seen := make(map[string]bool, len(first)+len(second))

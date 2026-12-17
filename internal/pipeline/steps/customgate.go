@@ -1,7 +1,6 @@
 package steps
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,25 +32,25 @@ func (s *CustomGateStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutc
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
 	}
-	fixSummary, err := s.runFixTurn(sctx)
-	if err != nil {
-		return nil, err
-	}
 	if !s.Gate.RequireSuccess {
+		fixSummary, err := s.runFixTurn(sctx)
+		if err != nil {
+			return nil, err
+		}
 		return s.executeCommand(sctx, fixSummary)
 	}
 	head := sctx.Run.HeadSHA
 	if err := cleanCheckHead(sctx, head); err != nil {
 		return nil, err
 	}
-	proof := gateProof(s.Gate, head)
+	proof := s.Gate.ProofForHead(head)
 	done, err := sctx.DB.HasGateProof(sctx.Run.ID, s.Name(), proof, false)
 	if err != nil {
 		return nil, err
 	}
 	if done {
 		sctx.Log("required gate already passed at " + head)
-		return &pipeline.StepOutcome{FixSummary: fixSummary}, nil
+		return &pipeline.StepOutcome{}, nil
 	}
 	if err := ensurePrepared(sctx, s.Name()); err != nil {
 		return nil, err
@@ -59,7 +58,7 @@ func (s *CustomGateStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutc
 	if err := cleanCheckHead(sctx, head); err != nil {
 		return nil, err
 	}
-	result, err := s.executeCommand(sctx, fixSummary)
+	result, err := s.executeCommand(sctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +84,6 @@ func hasBlockingFindingsJSONForGate(raw string) bool {
 	return err != nil || types.HasAskUserFindings(f) || hasBlockingFindings(f.Items) || len(types.AutoFixableFindings(f).Items) > 0
 }
 
-func gateProof(g config.Gate, head string) string {
-	raw, _ := json.Marshal(g)
-	return fmt.Sprintf("%s:%x", head, sha256.Sum256(raw))
-}
-
 func requireFinalGate(sctx *pipeline.StepContext, head string) error {
 	g := sctx.Config.RequiredGate()
 	if g == nil {
@@ -98,7 +92,7 @@ func requireFinalGate(sctx *pipeline.StepContext, head string) error {
 	if err := cleanCheckHead(sctx, head); err != nil {
 		return err
 	}
-	ok, err := sctx.DB.HasGateProof(sctx.Run.ID, g.StepName(), gateProof(*g, head), true)
+	ok, err := sctx.DB.HasGateProof(sctx.Run.ID, g.StepName(), g.ProofForHead(head), true)
 	if err != nil {
 		return fmt.Errorf("check required gate: %w", err)
 	}

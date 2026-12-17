@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -62,6 +63,11 @@ func (g *Gate) UnmarshalJSON(data []byte) error {
 	}
 	*g = Gate(decoded.gatePlain)
 	return nil
+}
+
+func (g Gate) ProofForHead(head string) string {
+	raw, _ := json.Marshal(g)
+	return fmt.Sprintf("%s:%x", head, sha256.Sum256(raw))
 }
 
 func (c *Config) RequiredGate() *Gate {
