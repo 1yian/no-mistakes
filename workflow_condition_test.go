@@ -7,6 +7,9 @@ import (
 
 type workflowConditionContext struct {
 	EventName      string
+	Repository     string
+	PRHeadRepo     string
+	MatrixOS       string
 	ReleaseTagName string
 	Cancelled      bool
 	Needs          map[string]string
@@ -96,6 +99,12 @@ func workflowConditionValue(expression string, context workflowConditionContext)
 	switch expression {
 	case "github.event_name":
 		return context.EventName, nil
+	case "github.repository":
+		return context.Repository, nil
+	case "github.event.pull_request.head.repo.full_name":
+		return context.PRHeadRepo, nil
+	case "matrix.os":
+		return context.MatrixOS, nil
 	case "github.event.release.tag_name":
 		return context.ReleaseTagName, nil
 	}
