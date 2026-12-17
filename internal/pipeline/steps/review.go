@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/testguidance"
@@ -27,6 +29,22 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	planSection, err := verificationPlanPromptSection(sctx)
 	if err != nil {
 		return nil, err
+	}
+	var rounds []*db.StepRound
+	if sctx.DB != nil && sctx.StepResultID != "" {
+		rounds, err = sctx.DB.GetRoundsByStep(sctx.StepResultID)
+		if err != nil {
+			return nil, fmt.Errorf("read Review decisions: %w", err)
+		}
+	}
+	noteRounds := rounds
+	if sctx.EvalReplay {
+		noteRounds = nil
+	}
+	redact := reviewNoteRedactor(noteRounds)
+	output := &reviewOutputPolicy{redact: redact}
+	if sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
+		output.declined = pipeline.DeclinedReviewFindingKeys(rounds)
 	}
 	ctx := sctx.Ctx
 	baseBranch := effectivePRBaseBranch(sctx)
@@ -131,7 +149,17 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	var fixSummary string
 	if sctx.Fixing && !sctx.SkipFixExecution {
 		previousFindings := sanitizedPreviousFindingsForPrompt(sctx.PreviousFindings)
-		historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + userIntentPromptSection(sctx) + planSection + testguidance.Rule
+		historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx, !sctx.EvalReplay) + userIntentPromptSection(sctx) + planSection + testguidance.Rule
+		verification := `- After all fixes are applied, run one focused verification limited to the changed area (the specific package, file, or test you touched) at the end of the fix round to confirm the fixes hold.
+- Do NOT run the complete repository test suite or lint suite during this fix round. The pipeline has dedicated test and lint steps after review that are the authoritative test and lint gates; their coverage may itself be focused on the changed area when the repository has no configured test or lint commands.
+- If the tool needed for that verification is missing, still apply every fix you intended and skip the unavailable verification. Never make fewer edits, or none, because verification is unavailable.
+- Return JSON with a "summary" field when you are done. Add a "verification_blocked" field, naming the missing tool and why verification could not run, only when the verification you intended could not run; otherwise omit it.`
+		if sctx.ReviewPolicy.FixCheck != "" {
+			verification = `- After applying all edits, return a JSON object with a "summary" field. Do NOT run verification yourself. The pipeline runs the focused check once on the resulting commit and owns later Test and Lint.`
+		}
+		if sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
+			historySection += "\nBatch independent reads in parallel.\n" + fixerContext(sctx, baseSHA, sctx.ReviewStartingHeadSHA)
+		}
 		fixPrompt := fmt.Sprintf(
 			`Investigate previous review findings and address legitimate ones.
 
@@ -154,10 +182,7 @@ Rules:
 - Do not add code comments explaining your fixes.
 - Apply all the fixes you intend to make first; do not run any verification in between individual fixes.
 - After applying the fixes and before verification, re-trace for each finding the concrete failing sequence it describes through the code as it now is, and trace the ordinary successful path through every function you changed, including each of its callers. Remove any alias, branch, parameter, or helper your fix made unreachable. A fix that makes the reported sequence pass while breaking the ordinary path, a caller's assumption, or a sibling site is a regression the next review will report.
-- After all fixes are applied, run one focused verification limited to the changed area (the specific package, file, or test you touched) at the end of the fix round to confirm the fixes hold.
-- Do NOT run the complete repository test suite or lint suite during this fix round. The pipeline has dedicated test and lint steps after review that are the authoritative test and lint gates; their coverage may itself be focused on the changed area when the repository has no configured test or lint commands.
-- If the tool needed for that verification is missing, still apply every fix you intended and skip the unavailable verification. Never make fewer edits, or none, because verification is unavailable.
-- Return JSON with a "summary" field when you are done. Add a "verification_blocked" field, naming the missing tool and why verification could not run, only when the verification you intended could not run; otherwise omit it.
+%s
 %s%s
 
 Previous review findings to address:
@@ -168,11 +193,12 @@ Previous review findings to address:
 			reviewScope,
 			baseBranch,
 			ignorePatterns,
+			verification,
 			fixSummaryRules(sctx, types.StepReview),
 			historySection,
 			previousFindings,
 		)
-		if sctx.Config.Review.Prepare {
+		if sctx.Config.Review.Prepare || sctx.ReviewPolicy.FixCheck != "" {
 			if err := ensurePrepared(sctx, s.Name()); err != nil {
 				return nil, fmt.Errorf("prepare review fix dependencies: %w", err)
 			}
@@ -187,17 +213,30 @@ Previous review findings to address:
 			Prompt:                    fixPrompt,
 			ErrorPrefix:               "agent fix",
 			FallbackSummary:           "address review findings",
+			RedactOutputText:          redact,
 			SessionRole:               pipeline.SessionRoleFixer,
 			Purpose:                   "review-fix",
 			Workload:                  workload,
-			ReportBlockedVerification: true,
+			ReportBlockedVerification: sctx.ReviewPolicy.FixCheck == "",
 		})
 		if err != nil {
 			return nil, err
 		}
 		fixSummary = summary
+		if sctx.ReviewPolicy.FixCheck != "" {
+			if parked, err := checkReviewFix(sctx, summary); err != nil || parked != nil {
+				return parked, err
+			}
+		}
 	}
 	reviewTargetSHA := sctx.Run.HeadSHA
+	strictCoverage := sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly
+	followup := strictCoverage && (sctx.Fixing || sctx.ReviewFollowingFix)
+	if strictCoverage {
+		if err := cleanCheckHead(sctx, reviewTargetSHA); err != nil {
+			return nil, err
+		}
+	}
 
 	// Required instruction-covered paths join the review scope before the empty
 	// scope shortcut, so pushed ignores cannot waive a trusted review obligation.
@@ -207,13 +246,28 @@ Previous review findings to address:
 	} else {
 		args = []string{"diff", "--name-only", "-z", "--no-renames", baseSHA + ".." + sctx.Run.HeadSHA}
 	}
-	changedFiles, err := git.Run(ctx, sctx.WorkDir, args...)
+	changedFiles, err := git.RunRaw(ctx, sctx.WorkDir, args...)
 	if err != nil {
 		return nil, fmt.Errorf("get changed files: %w", err)
 	}
-	changed := changedPathList(changedFiles)
+	pathsPayload := string(changedFiles)
+	if !strictCoverage {
+		pathsPayload = strings.TrimSpace(pathsPayload)
+	}
+	changed := changedPathList(pathsPayload)
 
 	reviewable, pathInstructions := reviewPathsAndInstructions(changed, sctx.Config, sctx.Log)
+	if strictCoverage {
+		for _, name := range reviewable {
+			if pipeline.ReviewPathKey(name, true) == "" {
+				return nil, errors.New("changed Git path cannot be represented in exact Review coverage")
+			}
+		}
+	}
+
+	if reviewNoteEcho(redact, reviewable...) {
+		return nil, errReviewNoteIdentity
+	}
 	var retained *Findings
 	if sctx.CoverageContinuation != nil {
 		prior, err := retainedCoverageForReview(sctx, baseSHA, reviewTargetSHA, reviewable)
@@ -227,6 +281,9 @@ Previous review findings to address:
 		noChangeFindings := Findings{
 			RiskLevel:     "low",
 			RiskRationale: "no reviewable changes",
+		}
+		if strictCoverage {
+			noChangeFindings.ReviewCoverageScope = currentReviewCoverageScope(sctx, baseSHA, reviewTargetSHA, reviewable)
 		}
 		// Nothing changed, so nothing needed covering; an empty coverage record
 		// is honest here and cannot clear any outstanding finding.
@@ -261,11 +318,11 @@ Previous review findings to address:
 	// net-deleted-author-lines git-diff backstop for the removal-of-required
 	// class - a fixer round that net-deletes author-added lines parks
 	// regardless of intent source. Held pending a scope decision.
-	asked, err := loadReviewConversation(sctx, convDir)
+	asked, err := loadReviewConversation(sctx, convDir, redact)
 	if err != nil {
 		return nil, err
 	}
-	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + rebaseIntegrationPromptSection(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction
+	historySection := executionContextPromptSection(sctx.WorkDir) + roundHistoryPromptSection(sctx, !sctx.EvalReplay) + settledQuestionsPromptSection(sctx) + supersededReviewHistoryPromptSection(sctx) + uncertifiedRoundHistoryPromptSection(sctx) + fixRoundProvenanceClause(sctx) + userIntentPromptSection(sctx) + planSection + intentConformanceReviewClause(sctx) + rebaseIntegrationPromptSection(sctx) + pipelineDeliveryPhaseClause() + testguidance.Rule + testguidance.ReviewerAction
 
 	// The authorization/privacy obligation below specializes the existing
 	// concrete-state trace only when changed behavior crosses a potentially
@@ -314,6 +371,16 @@ Previous review findings to address:
 	// fixer's removal rule has something to act on. It stays ask-user because
 	// whether extra surface is wanted is the author's call; the section
 	// deliberately adds no schema field or second reviewer.
+	if followup {
+		historySection = "\n\nFollow-up disposition: Use no-op for ordinary warnings and information. Keep blocking bugs as errors and decisions as ask-user regardless of severity.\n" + historySection
+	}
+	delta := deltaReviewSection(sctx, baseSHA, reviewTargetSHA, reviewable)
+	if delta != "" {
+		sctx.Log("delta-first re-review with fresh full coverage")
+		historySection = delta + historySection
+	} else if followup {
+		sctx.Log("using full re-review")
+	}
 	prompt := fmt.Sprintf(
 		`Review the code changes and return structured findings with a risk assessment.
 
@@ -382,7 +449,7 @@ Risk assessment (after listing all findings):
 		reviewScope,
 		baseBranch,
 		ignorePatterns,
-		reviewCoverageSection(reviewable),
+		reviewCoverageSection(reviewable, strictCoverage),
 		historySection,
 		pathInstructions,
 		agent.MemoryFilesRule,
@@ -461,7 +528,7 @@ Risk assessment (after listing all findings):
 	var findings Findings
 	var validationErrors []error
 	if retained != nil {
-		findings, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, *retained, reviewable, askDir)
+		findings, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, *retained, reviewable, askDir, output)
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +539,7 @@ Risk assessment (after listing all findings):
 		for attempt := 1; ; attempt++ {
 			result, err := s.runReviewAgent(sctx, "agent review", sessionRole, opts)
 			if err == nil {
-				findings, err = parseReviewAnalyzerOutput(result)
+				findings, err = output.parse(result)
 				if err == nil {
 					break
 				}
@@ -512,12 +579,19 @@ Risk assessment (after listing all findings):
 	// Delivering an answer to a finalize turn is the read-side case and is
 	// handled above; this is the ask-side one.
 	if retained == nil {
-		if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
+		if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings, redact); err != nil {
 			return nil, err
 		}
 	}
-	needsApproval := hasBlockingFindings(findings.Items)
-	if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
+	needsGate := func(items []Finding) bool {
+		if !followup {
+			return hasBlockingFindings(items)
+		}
+		blocking, _ := reviewDisposition(items, sctx.Config.ProtectedPaths)
+		return len(blocking) > 0
+	}
+	needsApproval := needsGate(findings.Items)
+	if !needsApproval && !pipeline.ReviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable, strictCoverage) {
 		// A clean round certifies the whole head, so it is held to a positive
 		// coverage record over every trusted reviewable path. An omitted
 		// reviewed_paths is not a legacy pass: the field is optional in the
@@ -536,29 +610,52 @@ Risk assessment (after listing all findings):
 		// remainder named, so a partial or fabricated record never approves.
 		completed := findings
 		if retained == nil {
-			completed, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir)
+			completed, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir, output)
 		}
 		if err != nil {
 			return nil, err
 		}
 		findings = completed
-		needsApproval = hasBlockingFindings(findings.Items)
-		if !needsApproval && !reviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable) {
-			sctx.Log(uncoveredReviewMessage(findings.ReviewedPaths, reviewable))
+		needsApproval = needsGate(findings.Items)
+		if !needsApproval && !pipeline.ReviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable, strictCoverage) {
+			sctx.Log(uncoveredReviewMessage(findings.ReviewedPaths, reviewable, strictCoverage))
+			needsApproval = true
+		}
+	}
+	if followup && !sctx.EvalReplay {
+		findings = types.NormalizeFindings(findings, string(s.Name()))
+		blocking, disclosed := reviewDisposition(findings.Items, sctx.Config.ProtectedPaths)
+		findings.Items = blocking
+		for _, item := range disclosed {
+			if !slices.ContainsFunc(findings.Disclosures, func(prior Finding) bool { return pipeline.SameFinding(prior, item) }) {
+				findings.Disclosures = append(findings.Disclosures, item)
+			}
+		}
+	}
+	if strictCoverage {
+		if err := cleanCheckHead(sctx, reviewTargetSHA); err != nil {
+			return nil, err
+		}
+		if !pipeline.ReviewedPathsCoverReviewable(findings.ReviewedPaths, reviewable, strictCoverage) {
 			needsApproval = true
 		}
 	}
 	findings.ReviewCoverageScope = currentReviewCoverageScope(sctx, baseSHA, reviewTargetSHA, reviewable)
+	if findings.Items == nil {
+		findings.Items = []Finding{}
+	}
 	findingsJSON, _ := json.Marshal(findings)
 
 	return approvedReviewOutcome(reviewTargetSHA, &pipeline.StepOutcome{
-		NeedsApproval:     needsApproval,
-		AutoFixable:       len(findings.Items) > 0,
-		Findings:          string(findingsJSON),
-		ReviewedPaths:     findings.ReviewedPaths,
-		WithdrawnFindings: withdrawnFindings(findings),
-		ReviewablePaths:   reviewable,
-		FixSummary:        fixSummary,
+		DeltaReview:           delta != "",
+		NeedsApproval:         needsApproval,
+		AutoFixable:           len(findings.Items) > 0,
+		Findings:              string(findingsJSON),
+		ReviewedPaths:         findings.ReviewedPaths,
+		WithdrawnFindings:     withdrawnFindings(findings),
+		ReviewablePaths:       reviewable,
+		ReviewOriginalReports: output.originalReports,
+		FixSummary:            fixSummary,
 	})
 }
 
@@ -604,13 +701,16 @@ func coveragePathLine(p string) string {
 // canonical list turns the coverage record into a checklist it can verify
 // itself before returning; the honest-reporting rules are unchanged, so a
 // file the reviewer did not examine still must not be listed.
-func reviewCoverageSection(paths []string) string {
+func reviewCoverageSection(paths []string, exact bool) string {
 	var b strings.Builder
 	b.WriteString("\nChanged files this review is held to (computed by the pipeline from the branch diff, minus ignored paths, plus instruction-covered paths unless the trusted default branch also ignores them):\n")
 	for _, p := range paths {
 		fmt.Fprintf(&b, "- %s\n", coveragePathLine(p))
 	}
 	b.WriteString("- A complete review pass examines every listed file and reports each one it actually read and judged in reviewed_paths.\n")
+	if exact {
+		b.WriteString("- Report exact Git paths in reviewed_paths, including leading and trailing whitespace. Do not trim or normalize a path.\n")
+	}
 	b.WriteString("- The pipeline treats any listed file missing from reviewed_paths as unreviewed and parks the head for approval; it never treats an omission as clean.\n")
 	return b.String()
 }
@@ -644,9 +744,9 @@ func reviewCoverageCompletionSection(missing []string) string {
 // review was readable, and an optional completion that crashes must not turn
 // it into either a certification it did not earn or a lost verdict. The merge
 // keeps the strict coverage rule intact - the union is re-checked by
-// reviewedPathsCoverReviewable, so an out-of-scope entry from either turn
+// the coverage check, so an out-of-scope entry from either turn
 // still fails the round and is named in the park message.
-func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt string, role pipeline.SessionRole, opts agent.RunOpts, findings Findings, reviewable []string, askDir string) (Findings, error) {
+func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt string, role pipeline.SessionRole, opts agent.RunOpts, findings Findings, reviewable []string, askDir string, output *reviewOutputPolicy) (Findings, error) {
 	if sctx.EvalReplay {
 		// Eval replay scores the review's findings against captured gold and
 		// never consumes the reviewed_paths certification, so the completion
@@ -658,15 +758,16 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 		// the incomplete record.
 		return findings, nil
 	}
-	missing := uncoveredReviewablePaths(findings.ReviewedPaths, reviewable)
+	strictCoverage := sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly
+	missing := uncoveredReviewablePaths(findings.ReviewedPaths, reviewable, strictCoverage)
 	if len(missing) == 0 {
 		// Nothing in-scope is missing; the park comes from out-of-scope
 		// reviewed_paths entries, which more review cannot cure.
 		return findings, nil
 	}
-	if hasInvalidReviewedPath(findings.ReviewedPaths) {
+	if hasInvalidReviewedPath(findings.ReviewedPaths, strictCoverage) {
 		// The record already carries an entry that is not a path at all. That
-		// entry makes reviewedPathsCoverReviewable fail no matter what the
+		// entry makes the coverage check fail no matter what the
 		// completion turn covers, so the round can only park; running the turn
 		// would spend an agent call on an uncurable record.
 		return findings, nil
@@ -680,7 +781,10 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 		sctx.Log(fmt.Sprintf("focused coverage pass failed (%s); parking on the incomplete coverage record", strings.ReplaceAll(err.Error(), "\n", "; ")))
 		return findings, nil
 	}
-	completion, err := parseReviewAnalyzerOutput(result)
+	completion, err := output.parse(result)
+	if errors.Is(err, errReviewNoteIdentity) {
+		return findings, err
+	}
 	if err != nil {
 		sctx.Log(fmt.Sprintf("focused coverage pass returned invalid findings (%s); parking on the incomplete coverage record", strings.ReplaceAll(err.Error(), "\n", "; ")))
 		return findings, nil
@@ -695,7 +799,7 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 		completion = stripped
 	}
 	findings.Items = append(findings.Items, completion.Items...)
-	findings.ReviewedPaths = mergeReviewedPaths(findings.ReviewedPaths, completion.ReviewedPaths)
+	findings.ReviewedPaths = mergeReviewedPaths(findings.ReviewedPaths, completion.ReviewedPaths, strictCoverage)
 	mergeReviewRisk(&findings, completion)
 	// The completion turn's prompt is the full review prompt, protocol section
 	// included, so it can legitimately ask its own substantiated question about
@@ -703,7 +807,7 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 	// this round already read once above; re-reading it here is the only way
 	// such a question is ever seen, since nothing reads the conversation again
 	// after this turn returns.
-	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
+	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings, output.redact); err != nil {
 		return findings, err
 	}
 	return findings, nil
@@ -756,8 +860,8 @@ func reviewRiskLevelRank(level string) int {
 // question. Called after every turn whose prompt could have included the
 // question protocol (the initial pass and the focused coverage-completion
 // turn), since either can legitimately ask a new substantiated question.
-func (s *ReviewStep) appendOpenReviewQuestionFindings(sctx *pipeline.StepContext, askDir string, findings *Findings) error {
-	conv, err := loadReviewConversation(sctx, askDir)
+func (s *ReviewStep) appendOpenReviewQuestionFindings(sctx *pipeline.StepContext, askDir string, findings *Findings, redact func(string) string) error {
+	conv, err := loadReviewConversation(sctx, askDir, redact)
 	if err != nil {
 		return err
 	}
@@ -796,6 +900,7 @@ func parseReviewAnalyzerOutput(result *agent.Result) (Findings, error) {
 	if err := json.Unmarshal(result.Output, &findings); err != nil {
 		return findings, fmt.Errorf("validate review analyzer findings: %w", err)
 	}
+	findings.Disclosures = nil
 	findings.RiskLevel = strings.TrimSpace(findings.RiskLevel)
 	findings.RiskScope = strings.TrimSpace(findings.RiskScope)
 	if findings.RiskLevel == "" || strings.TrimSpace(findings.RiskRationale) == "" || findings.RiskScope == "" {
@@ -915,6 +1020,15 @@ Fix-round provenance:
 - When a defect you report is in code a prior fix round changed, or is a sibling site of an invariant a prior fix round addressed, say so in the description: name the round, and whether that fix introduced the defect, left this sibling behind, or moved the defect. List every remaining sibling site so one fix round can close the class.
 - When the defects you are reporting are located in code a prior fix round introduced, and that code exceeds what the original finding required, report a single "ask-user" finding recommending that the prior round be reverted to the minimal fix, instead of filing further repairs on that machinery.
 `, fromSHA, toSHA)
+}
+
+func (s *ReviewStep) VerifyApprovalOverride(sctx *pipeline.StepContext) (string, error) {
+	if sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
+		if err := cleanCheckHead(sctx, sctx.Run.HeadSHA); err != nil {
+			return "", fmt.Errorf("%w: %v", pipeline.ErrApprovalBlocked, err)
+		}
+	}
+	return "", nil
 }
 
 // approvedReviewOutcome captures the immutable commit examined by this full

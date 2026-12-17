@@ -893,7 +893,7 @@ func findingIndex(round *db.StepRound) map[string]types.Finding {
 		return index
 	}
 	if round.FindingsJSON != nil {
-		for _, finding := range parseFindingItems(*round.FindingsJSON) {
+		for _, finding := range reportedFindings(*round.FindingsJSON) {
 			if id := strings.TrimSpace(finding.ID); id != "" {
 				index[id] = finding
 			}

@@ -292,6 +292,33 @@ func (d *DB) StartStepWithAutoFixLimit(id string, autoFixLimit int) error {
 	return nil
 }
 
+func (d *DB) RecordGateProof(runID, stepID, proof string) error {
+	result, err := d.sql.Exec(`UPDATE step_results SET gate_proof=? WHERE run_id=? AND id=?`, proof, runID, stepID)
+	if err != nil {
+		return fmt.Errorf("record required gate proof: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("missing required gate step")
+	}
+	return nil
+}
+
+func (d *DB) HasGateProof(runID string, step types.StepName, proof string, completed bool) (bool, error) {
+	var found bool
+	err := d.sql.QueryRow(`SELECT EXISTS(SELECT 1 FROM step_results WHERE run_id=? AND step_name=? AND gate_proof=? AND (NOT ? OR status=?))`, runID, step, proof, completed, types.StepStatusCompleted).Scan(&found)
+	return found, err
+}
+
+func (d *DB) PinReviewFixPolicy(id, policy string) (string, error) {
+	var pinned string
+	err := d.sql.QueryRow(`UPDATE step_results SET review_fix_policy = COALESCE(review_fix_policy, ?)
+		WHERE id = ? AND step_name = 'review' RETURNING review_fix_policy`, policy, id).Scan(&pinned)
+	if err != nil {
+		return "", fmt.Errorf("pin review fix policy: %w", err)
+	}
+	return pinned, nil
+}
+
 // PinReviewMaxFixRounds records a Review step's budget once, before execution.
 // Recovery and validation restarts keep the original pin, including zero.
 func (d *DB) PinReviewMaxFixRounds(id string, limit int) error {

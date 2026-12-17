@@ -24,6 +24,7 @@ type CandidateReport struct {
 	Cohort           string
 	Summary          EvaluationSummary
 	RepeatCount      int
+	ReviewRoutes     map[string]int
 	Confidence       *Interval
 	Provenance       LabelProvenance
 	AdjudicatedCases int
@@ -121,11 +122,15 @@ func Report(store *Store) ([]CandidateReport, error) {
 			Cohort:        cohort,
 			Summary:       summary,
 			RepeatCount:   repeats,
+			ReviewRoutes:  map[string]int{},
 			Confidence:    confidenceInterval(candidate, rows),
 			AverageWallMS: averageWallMS(rows),
 		}
 		seen := map[string]bool{}
 		for _, row := range rows {
+			if row.ReviewRoute != "" {
+				report.ReviewRoutes[row.ReviewRoute]++
+			}
 			if seen[row.CaseID] {
 				continue
 			}
@@ -493,6 +498,9 @@ func RenderReport(reports []CandidateReport) string {
 		s := report.Summary
 		fmt.Fprintf(&b, "\n%s (cohort %s)\n", s.Candidate, report.Cohort)
 		fmt.Fprintf(&b, "  replays: %d across %d repeat(s); labeled: %d; failures: %d\n", s.Total, report.RepeatCount, s.Labeled, s.Failures)
+		if len(report.ReviewRoutes) > 0 {
+			fmt.Fprintf(&b, "  review routes: full %d, delta %d, full fallback %d\n", report.ReviewRoutes["full"], report.ReviewRoutes["delta"], report.ReviewRoutes["full_fallback"])
+		}
 		fmt.Fprintf(&b, "  current gold provenance (distinct cases): %s\n", report.Provenance)
 		if report.AdjudicatedCases > 0 {
 			fmt.Fprintf(&b, "  scoring saved outputs against current labels for %d explicitly adjudicated case(s); other scores as recorded\n", report.AdjudicatedCases)

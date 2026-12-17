@@ -568,6 +568,7 @@ func (l *reviewFixRoundLimit) UnmarshalYAML(node *yaml.Node) error {
 
 // ReviewRaw is the YAML representation of review-step settings.
 type ReviewRaw struct {
+	ReviewFixPolicy `yaml:",inline"`
 	// MaxFixRounds bounds all Review fix rounds, automatic and explicit.
 	// Zero preserves the unbounded default. Trusted repository config only.
 	MaxFixRounds reviewFixRoundLimit `yaml:"max_fix_rounds"`
@@ -811,12 +812,15 @@ func (c *RepoConfig) UnmarshalYAML(value *yaml.Node) error {
 	return nil
 }
 
+const frozenBunPrepare = "bun install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts"
+
 // Commands holds optional per-repo command overrides.
 type Commands struct {
-	Prepare string `yaml:"prepare"`
-	Lint    string `yaml:"lint"`
-	Test    string `yaml:"test"`
-	Format  string `yaml:"format"`
+	TrustedBun bool   `yaml:"-" json:"-"`
+	Prepare    string `yaml:"prepare"`
+	Lint       string `yaml:"lint"`
+	Test       string `yaml:"test"`
+	Format     string `yaml:"format"`
 }
 
 // AutoFixRaw is the YAML representation of auto-fix config.
@@ -1219,6 +1223,7 @@ type Document struct {
 // decides whether the reviewer may ask questions while it works. The two
 // operator lists come from the global config and only ever add rules.
 type Review struct {
+	ReviewFixPolicy
 	// MaxFixRounds is the opt-in total Review fix-round budget (0 = unlimited).
 	MaxFixRounds int
 	// Prepare is true when commands.prepare runs before the first Review fix
@@ -3517,6 +3522,9 @@ func validatePRIntent(intent PRIntentRaw) error {
 // invalid block has to fail here, before it merges, rather than brick the
 // repository's pipeline afterwards. Do not scope this to the trusted copy.
 func validateReviewRaw(review ReviewRaw) error {
+	if err := review.ReviewFixPolicy.Validate(); err != nil {
+		return err
+	}
 	if review.MaxFixRounds < 0 {
 		return fmt.Errorf("review.max_fix_rounds must be non-negative (0 means unlimited)")
 	}
@@ -3807,10 +3815,12 @@ func EffectiveRepoConfig(pushed, trusted *RepoConfig, allowRepoCommands bool) *R
 		effective.Intent.Check = IntentCheckRaw{}
 	}
 	if allowRepoCommands {
+		effective.Commands.TrustedBun = trusted != nil && trusted.Commands.Prepare == frozenBunPrepare && effective.Commands.Prepare == frozenBunPrepare
 		return &effective
 	}
 	if trusted != nil {
 		effective.Commands = trusted.Commands
+		effective.Commands.TrustedBun = trusted.Commands.Prepare == frozenBunPrepare
 		effective.Agent = trusted.Agent
 		effective.Agents = copyAgents(trusted.Agents)
 	} else {
@@ -4584,6 +4594,7 @@ func merge(global *GlobalConfig, repo *RepoConfig, override *RepositoryOverride)
 		// separate sources rather than overlaid: they can only add rules, never
 		// replace or remove the repository's.
 		Review: Review{
+			ReviewFixPolicy:        repo.Review.ReviewFixPolicy,
 			MaxFixRounds:           int(repo.Review.MaxFixRounds),
 			Prepare:                repo.Review.Prepare,
 			Conversation:           repo.Review.Conversation,

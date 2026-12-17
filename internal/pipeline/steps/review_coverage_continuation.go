@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 func currentReviewCoverageScope(sctx *pipeline.StepContext, base, head string, paths []string) *types.ReviewCoverageScope {
-	scope := &types.ReviewCoverageScope{Version: 1, RunID: sctx.Run.ID, StepResultID: sctx.StepResultID, HeadSHA: head, RunBaseSHA: sctx.Run.BaseSHA, BaseSHA: base, TrustedConfigSHA: sctx.Config.TrustedConfigSHA, Paths: append([]string(nil), paths...)}
+	scope := &types.ReviewCoverageScope{Version: 1, ExactPaths: sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly, RunID: sctx.Run.ID, StepResultID: sctx.StepResultID, HeadSHA: head, RunBaseSHA: sctx.Run.BaseSHA, BaseSHA: base, TrustedConfigSHA: sctx.Config.TrustedConfigSHA, Paths: append([]string(nil), paths...)}
 	if sctx.CoverageContinuation != nil {
 		scope.SourceRoundID = sctx.CoverageContinuation.ID
 	}
@@ -30,13 +31,13 @@ func retainedCoverageForReview(sctx *pipeline.StepContext, base, head string, pa
 	if stored.ID != source.ID || stored.FindingsJSON == nil || source.FindingsJSON == nil || *stored.FindingsJSON != *source.FindingsJSON {
 		return Findings{}, fmt.Errorf("stored coverage source changed after the gate response")
 	}
-	findings, err := pipeline.RetainedReviewCoverage(stored, sctx.Run, sctx.StepResultID, sctx.Config.TrustedConfigSHA)
+	findings, err := pipeline.RetainedReviewCoverage(stored, sctx.Run, sctx.StepResultID, sctx.Config.TrustedConfigSHA, sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly)
 	if err != nil {
 		return Findings{}, err
 	}
 	scope := findings.ReviewCoverageScope
 	actual, err := git.HeadSHA(sctx.Ctx, sctx.WorkDir)
-	if err != nil || actual != head || scope.HeadSHA != head || scope.BaseSHA != base || len(scope.Paths) != len(paths) || hasInvalidReviewedPath(findings.ReviewedPaths) {
+	if err != nil || actual != head || scope.HeadSHA != head || scope.BaseSHA != base || len(scope.Paths) != len(paths) {
 		return Findings{}, fmt.Errorf("retained coverage does not match the current head/base/trusted paths")
 	}
 	dirty, err := git.Run(sctx.Ctx, sctx.WorkDir, "status", "--porcelain")

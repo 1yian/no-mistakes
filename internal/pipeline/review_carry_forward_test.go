@@ -814,16 +814,13 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundSilenceKeepsAnUnrelatedFinding
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(steps) > 0 && steps[0].FindingsJSON != nil && !strings.Contains(*steps[0].FindingsJSON, "question-q1") {
+		if len(steps) > 0 && steps[0].Status == types.StepStatusAwaitingApproval && steps[0].FindingsJSON != nil && !strings.Contains(*steps[0].FindingsJSON, "question-q1") {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("the answer round never landed")
 		}
 		time.Sleep(20 * time.Millisecond)
-	}
-	if steps[0].FindingsJSON == nil {
-		t.Fatal("the gate lost every finding, including the unrelated one")
 	}
 	outstanding := outstandingIDs(t, *steps[0].FindingsJSON)
 	if !outstanding["review-2"] {
@@ -833,17 +830,8 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundSilenceKeepsAnUnrelatedFinding
 		t.Fatalf("the withdrawn finding survived its own retraction: %s", *steps[0].FindingsJSON)
 	}
 
-	// The round's findings land before the gate re-parks, so the approval may
-	// briefly find no gate to answer.
-	for {
-		err := exec.Respond(types.StepReview, types.ActionApprove, nil)
-		if err == nil {
-			break
-		}
-		if !strings.Contains(err.Error(), "no step awaiting approval") || time.Now().After(deadline) {
-			t.Fatal(err)
-		}
-		time.Sleep(20 * time.Millisecond)
+	if err := exec.Respond(types.StepReview, types.ActionApprove, nil); err != nil {
+		t.Fatal(err)
 	}
 	waitExecutorDone(t, done)
 }
@@ -888,7 +876,7 @@ func TestResolveVerifiedFindingsJSON(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveVerifiedFindingsJSON(reviewCarryTwoFindings, tc.pending, tc.reviewed, []string{"service.go", "cache.go"}, tc.thisRound)
+			got := resolveVerifiedFindingsJSON(reviewCarryTwoFindings, tc.pending, tc.reviewed, []string{"service.go", "cache.go"}, tc.thisRound, false, nil)
 			parsed, err := types.ParseFindingsJSON(got)
 			if err != nil {
 				t.Fatalf("parse result: %v", err)
@@ -939,7 +927,7 @@ func TestResolveVerifiedFindingsJSON_FilelessPendingFinding(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := resolveVerifiedFindingsJSON(outstanding, tc.pending, tc.reviewed, []string{"service.go", "cache.go"}, tc.thisRound)
+			got := resolveVerifiedFindingsJSON(outstanding, tc.pending, tc.reviewed, []string{"service.go", "cache.go"}, tc.thisRound, false, nil)
 			if tc.wantCleared {
 				if got != "" {
 					parsed, err := types.ParseFindingsJSON(got)
@@ -1306,13 +1294,9 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundCannotWithdrawTheOperatorsOwnF
 			}
 			// The finalize turn tries to retract the operator's instruction.
 			// It reports no coverage either, so the withdrawal is the only
-			// route by which user-1 could leave. The extra finding is how the
-			// test sees this round land: the gate is already parked as
-			// fix_review from the round before, so the status alone would let
-			// it read a pre-answer snapshot and pass vacuously.
+			// route by which user-1 could leave.
 			return &StepOutcome{
 				NeedsApproval: true,
-				Findings:      `{"findings":[{"id":"review-9","severity":"info","file":"service.go","line":1,"description":"finalize turn ran","action":"no-op"}],"summary":"finalize"}`,
 				WithdrawnFindings: []types.WithdrawnFinding{
 					{ID: "user-1", Reason: "the answer says this is intended"},
 				},
@@ -1359,25 +1343,14 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundCannotWithdrawTheOperatorsOwnF
 	if err := exec.Respond(types.StepReview, types.ActionAnswer, nil); err != nil {
 		t.Fatal(err)
 	}
-	// The gate is already fix_review, so the status cannot say the answer round
-	// landed; its own finding is what does.
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		steps, err = database.GetStepsByRun(run.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(steps) > 0 && steps[0].FindingsJSON != nil && strings.Contains(*steps[0].FindingsJSON, "finalize turn ran") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the answer round never landed")
-		}
-		time.Sleep(20 * time.Millisecond)
+	rounds := waitForRounds(t, database, steps[0].ID, 3, types.StepStatusFixReview)
+	findings := rounds[2].FindingsJSON
+	if findings == nil {
+		t.Fatal("the answer round lost the operator's finding")
 	}
 	// Parsed, not substring-matched: an applied retraction records the id it
 	// removed on the round, so the id is present in the payload either way.
-	after, err := types.ParseFindingsJSON(*steps[0].FindingsJSON)
+	after, err := types.ParseFindingsJSON(*findings)
 	if err != nil {
 		t.Fatalf("parse gate findings: %v", err)
 	}
@@ -1388,11 +1361,11 @@ func TestExecutor_ReviewCarryForward_AnAnswerRoundCannotWithdrawTheOperatorsOwnF
 		}
 	}
 	if !stillOutstanding {
-		t.Fatalf("the reviewer retracted the operator's own finding; it may leave only on coverage or the operator's verdict: %s", *steps[0].FindingsJSON)
+		t.Fatalf("the reviewer retracted the operator's own finding; it may leave only on coverage or the operator's verdict: %s", *findings)
 	}
 	for _, w := range after.WithdrawnFindings {
 		if w.ID == "user-1" {
-			t.Fatalf("a refused retraction was recorded as if it had been applied: %s", *steps[0].FindingsJSON)
+			t.Fatalf("a refused retraction was recorded as if it had been applied: %s", *findings)
 		}
 	}
 

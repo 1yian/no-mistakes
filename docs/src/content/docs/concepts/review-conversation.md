@@ -488,6 +488,8 @@ settled question is something the reviewer must stop asking.
 same line/byte budget as the other decision channels
 (`internal/pipeline/steps/round_history.go`).
 
+For explicit declines, see [Finding decision history](/no-mistakes/reference/pipeline-steps/#finding-decision-history).
+
 ## Round history across a supersede
 
 With the coding agent applying the fixes, a worker push supersedes the parked run

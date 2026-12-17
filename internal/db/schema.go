@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS step_results (
     agent_pid        INTEGER,
     auto_fix_limit              INTEGER,
     review_max_fix_rounds        INTEGER,
+    review_fix_policy TEXT,
+    gate_proof TEXT,
     ci_fix_attempts             INTEGER NOT NULL DEFAULT 0,
     override_reason             TEXT,
     response_origin             TEXT NOT NULL DEFAULT 'unknown'
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS step_rounds (
     selected_finding_ids TEXT,
     selection_source     TEXT,
     response_origin      TEXT NOT NULL DEFAULT 'unknown',
+    ignore_reasons TEXT,
     fix_summary          TEXT,
     repair_published     INTEGER NOT NULL DEFAULT 0,
     duration_ms          INTEGER NOT NULL,
@@ -454,6 +457,7 @@ var migrationStatements = []string{
 	`ALTER TABLE runs ADD COLUMN ci_test_restart_pending INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE step_results ADD COLUMN response_origin TEXT NOT NULL DEFAULT 'unknown'`,
 	`ALTER TABLE step_rounds ADD COLUMN response_origin TEXT NOT NULL DEFAULT 'unknown'`,
+	`ALTER TABLE step_rounds ADD COLUMN ignore_reasons TEXT`,
 	// Why a failed step failed, when the executor could tell. NULL means no
 	// recorded cause, which is every historical row and every failure that is
 	// not an agent invocation's own error; only a recorded cause makes a
@@ -466,6 +470,8 @@ var migrationStatements = []string{
 	// Pin the opt-in total Review fix budget across recovery and restarts.
 	// NULL identifies a step started before this policy existed (unbounded).
 	`ALTER TABLE step_results ADD COLUMN review_max_fix_rounds INTEGER`,
+	`ALTER TABLE step_results ADD COLUMN review_fix_policy TEXT`,
+	`ALTER TABLE step_results ADD COLUMN gate_proof TEXT`,
 	// Caller-supplied PR title and description (axi run --pr-title /
 	// --pr-body-file). Written once, with the row, and NULL when not
 	// supplied; creation may use inherited values, while existing-PR updates

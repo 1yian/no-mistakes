@@ -225,10 +225,10 @@ func evalRunProgress(w io.Writer, evaluation eval.Evaluation, completed, total i
 			sRed.Render("✗"), progress, evaluation.CaseID, evaluation.Repeat, evaluation.Error)
 		return
 	}
-	fmt.Fprintf(w, "  %s %s  %s repeat %d  TP %d · FN %d · FP %d · pending %d  %s\n",
+	fmt.Fprintf(w, "  %s %s  %s repeat %d  TP %d · FN %d · FP %d · pending %d  %s  %s\n",
 		sGreen.Render("✓"), progress, evaluation.CaseID, evaluation.Repeat,
 		evaluation.TruePositive, evaluation.FalseNegative, evaluation.FalsePositive, evaluation.Pending,
-		formatMS(evaluation.DurationMS))
+		formatMS(evaluation.DurationMS), evaluation.ReviewRoute)
 }
 
 // renderEvalRunSummary renders the finished (or partially finished) replay

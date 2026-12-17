@@ -69,7 +69,7 @@ func roundFindingsByID(c Case) map[string]struct{ Severity, Action string } {
 	if err != nil || raw == "" {
 		return out
 	}
-	for _, finding := range parseFindingItems(raw) {
+	for _, finding := range reportedFindings(raw) {
 		id := strings.TrimSpace(finding.ID)
 		if id == "" {
 			continue

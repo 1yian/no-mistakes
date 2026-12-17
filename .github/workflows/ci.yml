@@ -13,7 +13,7 @@ on:
 
 jobs:
   check:
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","p620-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.repository == '1yian/no-mistakes' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","p620-ci"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
 
@@ -34,6 +34,7 @@ jobs:
         run: go vet ./...
 
   test:
+    if: ${{ !(github.event_name == 'pull_request' && github.repository == '1yian/no-mistakes' && github.event.pull_request.head.repo.full_name == github.repository) }}
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false
@@ -93,7 +94,7 @@ jobs:
             name: test (windows-gate-3)
             shard: gate
             gate_skip: '^Test([A-I]|ReconcileStale)'
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && startsWith(matrix.os, 'ubuntu') && fromJSON('["self-hosted","p620-ci"]') || matrix.os }}
+    runs-on: ${{ matrix.os }}
     # Sized for each Windows shard, which still sets the floor: git.exe plus
     # Defender tax makes git-backed packages ~10x their Linux time (see the
     # Defender note below). A single Windows `./...` job compiled every binary
@@ -193,8 +194,36 @@ jobs:
       - name: Build
         run: go build ./cmd/no-mistakes
 
+  test-p620:
+    name: test (P620 Linux and cross-builds)
+    if: ${{ github.event_name == 'pull_request' && github.repository == '1yian/no-mistakes' && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: [self-hosted, p620-ci]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Test on Linux
+        run: go test -race -timeout=20m ./...
+
+      - name: Build on Linux
+        run: go build ./cmd/no-mistakes
+
+      - name: Cross-build Darwin and Windows
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          GOOS=darwin GOARCH=arm64 go build -o "$RUNNER_TEMP/no-mistakes-darwin-arm64" ./cmd/no-mistakes
+          GOOS=darwin GOARCH=amd64 go build -o "$RUNNER_TEMP/no-mistakes-darwin-amd64" ./cmd/no-mistakes
+          GOOS=windows GOARCH=amd64 go build -o "$RUNNER_TEMP/no-mistakes-windows-amd64.exe" ./cmd/no-mistakes
+          GOOS=windows GOARCH=arm64 go build -o "$RUNNER_TEMP/no-mistakes-windows-arm64.exe" ./cmd/no-mistakes
+
   e2e:
-    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","p620-ci"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.repository == '1yian/no-mistakes' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON('["self-hosted","p620-ci"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v6
 

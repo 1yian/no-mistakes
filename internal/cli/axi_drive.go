@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1421,7 +1422,7 @@ func driveRunScoped(ctx context.Context, progress io.Writer, client *ipc.Client,
 			if action == types.ActionFix {
 				fixedSteps[gate.Name] = true
 			}
-			if _, err := sendRespond(client, runID, types.StepName(gate.Name), action, findingIDs, nil, nil, nil, "", types.ResponseOriginAutoYes); err != nil {
+			if _, err := sendRespond(client, runID, types.StepName(gate.Name), action, findingIDs, nil, nil, nil, nil, "", types.ResponseOriginAutoYes); err != nil {
 				return nil, false, fmt.Errorf("auto-resolve %s: %w", gate.Name, err)
 			}
 			pendingGate = gateKey
@@ -1526,7 +1527,7 @@ func getRunInfo(ctx context.Context, socketPath, runID string) (*ipc.RunInfo, er
 // what it recorded. A response the daemon refused is returned as a
 // *respondRefusalError - the gate is still parked and the response can be
 // corrected.
-func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, findingIDs, ignoreFindingIDs []string, instructions map[string]string, added []types.Finding, approvalReason string, origin types.ResponseOrigin, coverage ...*ipc.CoverageBinding) (ipc.RespondResult, error) {
+func sendRespond(client *ipc.Client, runID string, step types.StepName, action types.ApprovalAction, findingIDs, ignoreFindingIDs []string, ignoreReasons, instructions map[string]string, added []types.Finding, approvalReason string, origin types.ResponseOrigin, coverage ...*ipc.CoverageBinding) (ipc.RespondResult, error) {
 	params := &ipc.RespondParams{
 		Origin:           origin,
 		RunID:            runID,
@@ -1534,6 +1535,7 @@ func sendRespond(client *ipc.Client, runID string, step types.StepName, action t
 		Action:           action,
 		FindingIDs:       findingIDs,
 		IgnoreFindingIDs: ignoreFindingIDs,
+		IgnoreReasons:    ignoreReasons,
 		Instructions:     instructions,
 		// axi is the agent-driver surface: its --instructions are the
 		// driving agent's fix guidance, never the user's own decision.
@@ -1810,7 +1812,7 @@ func successReportHelp(fixes []fixRow) []string {
 const legacyApprovalReasonRefusal = "an approval reason applies only to Test approval"
 
 func newAxiRespondCmd() *cobra.Command {
-	var action, step, findings, ignore, instructions, instructionsFile, addFinding, addFindingFile, reason, runID string
+	var action, step, findings, ignore, ignoreReasons, instructions, instructionsFile, addFinding, addFindingFile, reason, runID string
 	var autoYes bool
 	var wait time.Duration
 
@@ -1861,6 +1863,7 @@ func newAxiRespondCmd() *cobra.Command {
 					step:             step,
 					findings:         findings,
 					ignore:           ignore,
+					ignoreReasons:    ignoreReasons,
 					instructions:     instructions,
 					instructionsFile: instructionsFile,
 					addFinding:       addFinding,
@@ -1878,6 +1881,7 @@ func newAxiRespondCmd() *cobra.Command {
 	cmd.Flags().StringVar(&runID, "run", "", "answer this run id directly, without resolving the current branch or worktree")
 	cmd.Flags().StringVar(&step, "step", "", "step to respond to (default: the step awaiting approval)")
 	cmd.Flags().StringVar(&findings, "findings", "", "comma-separated finding IDs to fix (with --action fix)")
+	cmd.Flags().StringVar(&ignoreReasons, "ignore-reasons", "", "JSON object mapping explicitly ignored Review IDs to notes for this run’s Review fixer and reviewer only")
 	cmd.Flags().StringVar(&ignore, "ignore", "", "comma-separated finding IDs to decline (with --action fix); every finding the gate shows must be in --findings or --ignore unless an earlier round of this step already decided it, and a finding that round chose to fix cannot be declined")
 	cmd.Flags().StringVar(&instructions, "instructions", "", "guidance applied to selected findings; '-' reads stdin (exclusive with --instructions-file)")
 	cmd.Flags().StringVar(&instructionsFile, "instructions-file", "", "read fix guidance from a file (exclusive with --instructions)")
@@ -1894,6 +1898,7 @@ type respondArgs struct {
 	step             string
 	findings         string
 	ignore           string
+	ignoreReasons    string
 	instructions     string
 	instructionsFile string
 	addFinding       string
@@ -1935,6 +1940,12 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 		return emitError(cmd, 2, "complete-coverage cannot approve subsequent gates or change findings")
 	}
 
+	var ignoreReasons map[string]string
+	if cmd.Flags().Changed("ignore-reasons") {
+		if act != types.ActionFix || ra.ignore == "" || json.Unmarshal([]byte(ra.ignoreReasons), &ignoreReasons) != nil || len(ignoreReasons) == 0 {
+			return emitError(cmd, 2, "--ignore-reasons requires --action fix, --ignore and a JSON object mapping ignored IDs to reasons")
+		}
+	}
 	instructionsStdin := cmd.Flags().Changed("instructions") && ra.instructions == "-"
 	findingStdin := cmd.Flags().Changed("add-finding") && ra.addFinding == "-"
 	if instructionsStdin && findingStdin {
@@ -2083,7 +2094,7 @@ func runAxiRespond(cmd *cobra.Command, ra respondArgs) error {
 			return emitError(cmd, 1, "daemon did not provide a bound review round for coverage continuation")
 		}
 	}
-	result, err := sendRespond(env.client, runID, stepName, act, findingIDs, ignoreIDs, instructions, added, reason, types.ResponseOriginInteractive, coverage)
+	result, err := sendRespond(env.client, runID, stepName, act, findingIDs, ignoreIDs, ignoreReasons, instructions, added, reason, types.ResponseOriginInteractive, coverage)
 	if err != nil {
 		var refusal *respondRefusalError
 		if errors.As(err, &refusal) {

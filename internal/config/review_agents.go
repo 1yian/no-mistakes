@@ -11,6 +11,23 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
+const DeltaErrorOnly = "delta_error_only"
+
+type ReviewFixPolicy struct {
+	Rereview string `yaml:"rereview,omitempty" json:"rereview,omitempty"`
+	FixCheck string `yaml:"fix_check,omitempty" json:"fix_check,omitempty"`
+}
+
+func (p ReviewFixPolicy) Validate() error {
+	if p.Rereview != "" && p.Rereview != DeltaErrorOnly {
+		return fmt.Errorf("review.rereview must be %q or unset", DeltaErrorOnly)
+	}
+	if p.FixCheck != "" && (strings.TrimSpace(p.FixCheck) == "" || strings.ContainsRune(p.FixCheck, 0)) {
+		return fmt.Errorf("review.fix_check must be a nonempty command")
+	}
+	return nil
+}
+
 // Review-loop role keys. The base roles serve every round. The *_after_round
 // roles are opt-in later-round overlays: unset, every round keeps running on
 // the base role exactly as before.
