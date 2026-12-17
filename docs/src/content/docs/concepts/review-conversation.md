@@ -488,7 +488,7 @@ settled question is something the reviewer must stop asking.
 same line/byte budget as the other decision channels
 (`internal/pipeline/steps/round_history.go`).
 
-An [explicit ignore reason](/no-mistakes/reference/cli/#axi-respond) travels with the decision in round history. A reviewer can distinguish a settled trade-off from work that was not selected for an automatic fix. A materially new problem is still reportable.
+For explicit declines, see [Finding decision history](/no-mistakes/reference/pipeline-steps/#finding-decision-history).
 
 ## Round history across a supersede
 
