@@ -1957,7 +1957,7 @@ rounds:
 		// This runs before the NeedsApproval check so that all severity
 		// levels (including "info") get a chance at automatic fixing.
 		autoFixable := outcome.AutoFixable
-		if reviewPolicy.Rereview == config.DeltaErrorOnly && (sctx.Fixing || sctx.ReviewFollowingFix) && (hasAskUserFindingsJSON(effectiveFindings) || len(pendingVerificationIDs) > 0) {
+		if reviewPolicy.Rereview == config.DeltaErrorOnly && (sctx.Fixing || sctx.ReviewFollowingFix) && hasAskUserFindingsJSON(effectiveFindings) {
 			autoFixable = false
 		}
 		if stepName.IsCustomGate() {

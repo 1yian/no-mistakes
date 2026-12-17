@@ -10,6 +10,7 @@ import (
 
 	"github.com/kunchenguid/no-mistakes/internal/agent"
 	"github.com/kunchenguid/no-mistakes/internal/config"
+	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/testguidance"
@@ -27,6 +28,18 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 	planSection, err := verificationPlanPromptSection(sctx)
 	if err != nil {
 		return nil, err
+	}
+	var rounds []*db.StepRound
+	if sctx.DB != nil && sctx.StepResultID != "" && !sctx.EvalReplay {
+		rounds, err = sctx.DB.GetRoundsByStep(sctx.StepResultID)
+		if err != nil {
+			return nil, fmt.Errorf("read Review decisions: %w", err)
+		}
+	}
+	redact := reviewNoteRedactor(rounds)
+	output := reviewOutputPolicy{redact: redact}
+	if sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
+		output.declined = pipeline.DeclinedReviewFindingKeys(rounds)
 	}
 	ctx := sctx.Ctx
 	baseBranch := effectivePRBaseBranch(sctx)
@@ -140,7 +153,7 @@ func (s *ReviewStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome,
 			verification = `- After applying all edits, return a JSON object with a "summary" field. Do NOT run verification yourself. The pipeline runs the focused check once on the resulting commit and owns later Test and Lint.`
 		}
 		if sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
-			historySection += "\nBatch independent reads in parallel. Batch edits on independent files where safe; serialize edits that overlap or depend on one another.\n" + fixerContext(sctx, baseSHA, sctx.ReviewStartingHeadSHA)
+			historySection += "\nBatch independent reads in parallel.\n" + fixerContext(sctx, baseSHA, sctx.ReviewStartingHeadSHA)
 		}
 		fixPrompt := fmt.Sprintf(
 			`Investigate previous review findings and address legitimate ones.
@@ -195,6 +208,7 @@ Previous review findings to address:
 			Prompt:                    fixPrompt,
 			ErrorPrefix:               "agent fix",
 			FallbackSummary:           "address review findings",
+			RedactOutputText:          redact,
 			SessionRole:               pipeline.SessionRoleFixer,
 			Purpose:                   "review-fix",
 			Workload:                  workload,
@@ -494,7 +508,7 @@ Risk assessment (after listing all findings):
 	var findings Findings
 	var validationErrors []error
 	if retained != nil {
-		findings, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, *retained, reviewable, askDir)
+		findings, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, *retained, reviewable, askDir, output)
 		if err != nil {
 			return nil, err
 		}
@@ -505,7 +519,7 @@ Risk assessment (after listing all findings):
 		for attempt := 1; ; attempt++ {
 			result, err := s.runReviewAgent(sctx, "agent review", sessionRole, opts)
 			if err == nil {
-				findings, err = parseReviewAnalyzerOutput(result)
+				findings, err = output.parse(result)
 				if err == nil {
 					break
 				}
@@ -545,7 +559,7 @@ Risk assessment (after listing all findings):
 	// Delivering an answer to a finalize turn is the read-side case and is
 	// handled above; this is the ask-side one.
 	if retained == nil {
-		if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
+		if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings, redact); err != nil {
 			return nil, err
 		}
 	}
@@ -576,7 +590,7 @@ Risk assessment (after listing all findings):
 		// remainder named, so a partial or fabricated record never approves.
 		completed := findings
 		if retained == nil {
-			completed, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir)
+			completed, err = s.completeCoverageGaps(sctx, turnPrompt, sessionRole, opts, findings, reviewable, askDir, output)
 		}
 		if err != nil {
 			return nil, err
@@ -699,7 +713,7 @@ func reviewCoverageCompletionSection(missing []string) string {
 // keeps the strict coverage rule intact - the union is re-checked by
 // the coverage check, so an out-of-scope entry from either turn
 // still fails the round and is named in the park message.
-func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt string, role pipeline.SessionRole, opts agent.RunOpts, findings Findings, reviewable []string, askDir string) (Findings, error) {
+func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt string, role pipeline.SessionRole, opts agent.RunOpts, findings Findings, reviewable []string, askDir string, output reviewOutputPolicy) (Findings, error) {
 	if sctx.EvalReplay {
 		// Eval replay scores the review's findings against captured gold and
 		// never consumes the reviewed_paths certification, so the completion
@@ -733,7 +747,7 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 		sctx.Log(fmt.Sprintf("focused coverage pass failed (%s); parking on the incomplete coverage record", strings.ReplaceAll(err.Error(), "\n", "; ")))
 		return findings, nil
 	}
-	completion, err := parseReviewAnalyzerOutput(result)
+	completion, err := output.parse(result)
 	if err != nil {
 		sctx.Log(fmt.Sprintf("focused coverage pass returned invalid findings (%s); parking on the incomplete coverage record", strings.ReplaceAll(err.Error(), "\n", "; ")))
 		return findings, nil
@@ -756,7 +770,7 @@ func (s *ReviewStep) completeCoverageGaps(sctx *pipeline.StepContext, basePrompt
 	// this round already read once above; re-reading it here is the only way
 	// such a question is ever seen, since nothing reads the conversation again
 	// after this turn returns.
-	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings); err != nil {
+	if err := s.appendOpenReviewQuestionFindings(sctx, askDir, &findings, output.redact); err != nil {
 		return findings, err
 	}
 	return findings, nil
@@ -809,13 +823,16 @@ func reviewRiskLevelRank(level string) int {
 // question. Called after every turn whose prompt could have included the
 // question protocol (the initial pass and the focused coverage-completion
 // turn), since either can legitimately ask a new substantiated question.
-func (s *ReviewStep) appendOpenReviewQuestionFindings(sctx *pipeline.StepContext, askDir string, findings *Findings) error {
+func (s *ReviewStep) appendOpenReviewQuestionFindings(sctx *pipeline.StepContext, askDir string, findings *Findings, redact func(string) string) error {
 	conv, err := loadReviewConversation(sctx, askDir)
 	if err != nil {
 		return err
 	}
-	recordAnsweredQuestions(sctx, conv)
+	recordAnsweredQuestions(sctx, conv, redact)
 	questionFindings := openReviewQuestionFindings(conv)
+	for i := range questionFindings {
+		questionFindings[i].Description = redact(questionFindings[i].Description)
+	}
 	if len(questionFindings) > 0 {
 		if conv.QuestionsIncomplete {
 			sctx.Log("review parked: the reviewer's question history could not be read in full, so answers are refused and this gate needs a human decision")

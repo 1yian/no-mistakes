@@ -8,6 +8,7 @@ import (
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/pipeline"
 	"github.com/kunchenguid/no-mistakes/internal/reviewqa"
+	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
 // Bounds on the published review conversation. The PR body competes for a
@@ -135,6 +136,29 @@ func publishedRunConversation(sctx *pipeline.StepContext) reviewqa.Conversation 
 	conv, err := reviewqa.Load(dir)
 	if err != nil {
 		return reviewqa.Conversation{}
+	}
+	if sctx.DB != nil && sctx.Run != nil {
+		steps, err := sctx.DB.GetStepsByRun(sctx.Run.ID)
+		if err != nil {
+			return reviewqa.Conversation{}
+		}
+		var rounds []*db.StepRound
+		for _, step := range steps {
+			if step.StepName != types.StepReview {
+				continue
+			}
+			own, err := sctx.DB.GetRoundsByStep(step.ID)
+			if err != nil {
+				return reviewqa.Conversation{}
+			}
+			rounds = append(rounds, own...)
+		}
+		redact := reviewNoteRedactor(rounds)
+		for i := range conv.Entries {
+			entry := &conv.Entries[i]
+			entry.Question.Question = redact(entry.Question.Question)
+			entry.Reason = redact(entry.Reason)
+		}
 	}
 	return conv
 }

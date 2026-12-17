@@ -277,6 +277,39 @@ func ChosenFindingKeys(round *db.StepRound) map[string]bool {
 	return keys
 }
 
+func DeclinedReviewFindingKeys(rounds []*db.StepRound) map[string]bool {
+	declined := make(map[string]bool)
+	chosen := make(map[string]bool)
+	for _, round := range rounds {
+		if round.SelectedFindingIDs == nil {
+			continue
+		}
+		var selected []string
+		if json.Unmarshal([]byte(*round.SelectedFindingIDs), &selected) != nil || selected == nil {
+			continue
+		}
+		for _, item := range selectedFindingIdentities([]*db.StepRound{round}) {
+			key := FindingDecisionKey(item)
+			chosen[key] = true
+			delete(declined, key)
+		}
+		if !humanDecidedRound(round) || round.FindingsJSON == nil {
+			continue
+		}
+		findings, err := types.ParseFindingsJSON(*round.FindingsJSON)
+		if err != nil {
+			continue
+		}
+		for _, item := range findings.Items {
+			key := FindingDecisionKey(item)
+			if item.ID != "" && !slices.Contains(selected, item.ID) && !chosen[key] {
+				declined[key] = true
+			}
+		}
+	}
+	return declined
+}
+
 func earlierUserDecisionIDs(rounds []*db.StepRound, gate string) map[string]bool {
 	keys := make(map[string]bool)
 	for _, round := range rounds {

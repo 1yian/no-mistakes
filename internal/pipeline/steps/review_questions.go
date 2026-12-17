@@ -338,7 +338,7 @@ func loadBranchReviewAnswers(sctx *pipeline.StepContext) ([]db.ReviewAnswer, boo
 // column into a primary key. The blast radius stays this store: such a
 // development database reports loudly here and is repaired by dropping the
 // table by hand, and nothing else in the application is affected.
-func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversation) {
+func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversation, redact func(string) string) {
 	if sctx == nil || sctx.DB == nil || sctx.Repo == nil || sctx.Run == nil {
 		return
 	}
@@ -351,17 +351,21 @@ func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversat
 	// writing only the latest state would erase the earlier decision from the
 	// do-not-re-raise set and from the PR body.
 	for _, ask := range conv.SettledAsks() {
+		options := make([]string, len(ask.Question.Options))
+		for i, option := range ask.Question.Options {
+			options[i] = redact(option)
+		}
 		err := sctx.DB.RecordReviewAnswer(db.ReviewAnswer{
 			RepoID:     sctx.Repo.ID,
 			Branch:     branch,
 			QuestionID: ask.Question.ID,
 			RunID:      sctx.Run.ID,
 			AskOrdinal: ask.Ordinal,
-			Question:   ask.Question.Question,
-			Options:    ask.Question.Options,
-			File:       ask.Question.File,
+			Question:   redact(ask.Question.Question),
+			Options:    options,
+			File:       redact(ask.Question.File),
 			Line:       ask.Question.Line,
-			Answer:     ask.Answer.Answer,
+			Answer:     redact(ask.Answer.Answer),
 			AnsweredBy: ask.Answer.AnsweredBy,
 			AnsweredAt: ask.Answer.AnsweredAt,
 		})

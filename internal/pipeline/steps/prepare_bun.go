@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -18,6 +19,10 @@ type bunPreparation struct {
 	modules string
 	shared  bool
 }
+
+var bunRegistrySpec = regexp.MustCompile(`^[A-Za-z0-9*~^<>=|.+ -]+$`)
+var bunLockString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+var bunLocalResolution = regexp.MustCompile(`(?i)(^|@)(file:|link:|workspace:|portal:|[./\\]|[a-z]:[/\\])`)
 
 func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 	modules := filepath.Join(sctx.WorkDir, "node_modules")
@@ -37,11 +42,24 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 	}
 	raw, err := git.ReadWorktree(sctx.Ctx, sctx.WorkDir, 1<<20, "", "show", "HEAD:package.json")
 	var manifest struct {
-		Workspaces json.RawMessage   `json:"workspaces"`
-		Patches    map[string]string `json:"patchedDependencies"`
+		Workspaces           json.RawMessage   `json:"workspaces"`
+		Patches              map[string]string `json:"patchedDependencies"`
+		Dependencies         map[string]string `json:"dependencies"`
+		DevDependencies      map[string]string `json:"devDependencies"`
+		OptionalDependencies map[string]string `json:"optionalDependencies"`
+		PeerDependencies     map[string]string `json:"peerDependencies"`
+		Overrides            map[string]string `json:"overrides"`
+		Resolutions          map[string]string `json:"resolutions"`
 	}
 	if err != nil || json.Unmarshal(raw, &manifest) != nil || manifest.Workspaces != nil {
 		return cold, nil
+	}
+	for _, specs := range []map[string]string{manifest.Dependencies, manifest.DevDependencies, manifest.OptionalDependencies, manifest.PeerDependencies, manifest.Overrides, manifest.Resolutions} {
+		for _, spec := range specs {
+			if !bunRegistrySpec.MatchString(spec) || bunLocalResolution.MatchString(spec) {
+				return cold, nil
+			}
+		}
 	}
 	for _, file := range manifest.Patches {
 		if !filepath.IsLocal(file) || !strings.HasPrefix(filepath.ToSlash(filepath.Clean(file)), "patches/") {
@@ -55,10 +73,10 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !strings.Contains(head, "\tbun.lock\x00") && !strings.Contains(head, "\tbun.lockb\x00") {
+	if !strings.Contains(head, "\tbun.lock\x00") || strings.Contains(head, "\tbun.lockb\x00") {
 		return cold, nil
 	}
-	if strings.Contains(head, "120000 blob ") {
+	if strings.Contains(head, "120000 blob ") || strings.Contains(head, "160000 commit ") {
 		return cold, nil
 	}
 	trusted, err := tree(sctx.Config.TrustedConfigSHA)
@@ -66,6 +84,16 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 	dirty, err := git.Run(sctx.Ctx, sctx.WorkDir, append([]string{"status", "--porcelain", "--ignored", "--"}, inputs...)...)
 	if err != nil || dirty != "" {
 		return cold, nil
+	}
+	lock, err := git.ReadWorktree(sctx.Ctx, sctx.WorkDir, 8<<20, "", "show", "HEAD:bun.lock")
+	if err != nil || !strings.HasPrefix(strings.TrimSpace(string(lock)), "{") {
+		return cold, nil
+	}
+	for _, token := range bunLockString.FindAll(lock, -1) {
+		var value string
+		if json.Unmarshal(token, &value) != nil || bunLocalResolution.MatchString(value) {
+			return cold, nil
+		}
 	}
 	version, status, err := runStepShellCommand(sctx, "bun --version")
 	if err != nil || status != 0 || strings.TrimSpace(version) == "" {

@@ -61,6 +61,9 @@ func reviewDisposition(items []Finding, protected []string) (blocking, disclosed
 		if ordinary {
 			disclosed = append(disclosed, item)
 		} else {
+			if item.Action == types.ActionAutoFix && item.Severity != types.FindingSeverityError {
+				item.Action = types.ActionAskUser
+			}
 			blocking = append(blocking, item)
 		}
 	}

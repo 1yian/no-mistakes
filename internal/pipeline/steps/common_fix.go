@@ -26,6 +26,7 @@ type fixExecutionOptions struct {
 	ErrorPrefix             string
 	FallbackSummary         string
 	AfterAgentRun           func(*agent.Result) error
+	RedactOutputText        func(string) string
 	// RunAgent overrides the agent-call seam while leaving preparation and
 	// post-agent commit work on the step context. Review uses it to apply a
 	// fresh review_agent_timeout stall budget at the instant each fixer starts.
@@ -637,6 +638,9 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 		}
 		sctx.Log(fmt.Sprintf("warning: could not parse fix summary: %v", err))
 	}
+	if opts.RedactOutputText != nil && opts.RedactOutputText(summary) != summary {
+		summary = ""
+	}
 	committed, err := commitAgentFixesWithResult(sctx, stepName, summary, opts.FallbackSummary, result)
 	if err != nil {
 		return "", err
@@ -646,7 +650,11 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 		if err != nil {
 			return "", fmt.Errorf("resolve head after %s fix: %w", stepName, err)
 		}
-		logBlockedVerification(sctx, blockedVerification(result), committed || headAfterAgent != headBeforeAgent)
+		blocked := blockedVerification(result)
+		if opts.RedactOutputText != nil {
+			blocked = opts.RedactOutputText(blocked)
+		}
+		logBlockedVerification(sctx, blocked, committed || headAfterAgent != headBeforeAgent)
 	}
 	return fixResultSummary(committed), nil
 }

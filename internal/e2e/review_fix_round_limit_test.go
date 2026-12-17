@@ -593,7 +593,7 @@ func TestDeltaReviewJourney(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX gate commands")
 	}
-	for _, mode := range []string{"green", "fallback", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "bun", "bun-failure", "delivery-retry"} {
+	for _, mode := range []string{"green", "fallback", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "bun", "bun-local", "bun-failure", "extra-error", "delivery-retry"} {
 		t.Run(mode, func(t *testing.T) {
 			agent := fixRoundLimitScenario(t, true)
 			raw, err := os.ReadFile(agent)
@@ -614,6 +614,21 @@ func TestDeltaReviewJourney(t *testing.T) {
           severity: warning
           file: other.txt
           description: "Deliberate fallback"`, 1)
+			if mode == "green" || mode == "fallback" {
+				scenario = strings.Replace(scenario, "id: broken-service", "id: settled", 1)
+				scenario = strings.Replace(scenario, "Check the fallback later", "Check the fallback later (private fallback rationale)", 1)
+				scenario = strings.Replace(scenario, `summary: "rereview"`, `  - id: repeated-with-different-id
+          severity: warning
+          file: other.txt
+          description: "Deliberate fallback"
+          action: auto-fix
+      summary: "rereview private fallback rationale"`, 1)
+			}
+			if mode == "extra-error" {
+				scenario = strings.Replace(string(raw), "id: still-broken", "id: current-service-error", 1)
+				scenario = strings.Replace(scenario, "Service is still broken after the fix", "Service is broken", 1)
+				scenario = strings.ReplaceAll(scenario, "severity: warning", "severity: error")
+			}
 			if mode == "green" {
 				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, `new: "fixed\nend\n"
       - path: excluded.txt
@@ -623,11 +638,15 @@ func TestDeltaReviewJourney(t *testing.T) {
 			if mode == "fallback" {
 				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, "new: "+fmt.Sprintf("%q", "fixed\n"+strings.Repeat("large follow-up ", 3000)+"\nend\n"), 1)
 			}
-			if mode == "bun" {
-				scenario = strings.Replace(scenario, `old: "end\n"`, `old: "end\n"
-        new: "fixed\nend\n"
-      - path: bun.lock
-        old: "old-lock\n"`, 1)
+			if mode == "bun" || mode == "bun-local" {
+				path, old := "bun.lock", "old-package"
+				if mode == "bun-local" {
+					path, old = "vendor/tool/version.txt", "old-package"
+				}
+				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, fmt.Sprintf(`new: "fixed\nend\n"
+      - path: %s
+        old: %q
+        new: "new-package"`, path, old), 1)
 			}
 			if mode == "omitted" {
 				scenario = strings.Replace(scenario, `summary: "rereview"`, "reviewed_paths: [other.txt]\n      summary: rereview", 1)
@@ -659,15 +678,20 @@ func TestDeltaReviewJourney(t *testing.T) {
 			installTrace := filepath.Join(t.TempDir(), "installs")
 			if strings.HasPrefix(mode, "bun") {
 				h.CommitChange("main", ".gitignore", "node_modules/\n", "ignore dependencies")
-				h.CommitChange("main", "package.json", "{}\n", "manifest")
-				h.CommitChange("main", "bun.lock", "old-lock\n", "lock")
+				manifest, input := "{}\n", "bun.lock"
+				if mode == "bun-local" {
+					manifest, input = `{"dependencies":{"tool":"file:vendor/tool"}}`, "vendor/tool/version.txt"
+					h.CommitChange("main", input, "old-package\n", "local dependency")
+				}
+				h.CommitChange("main", "package.json", manifest, "manifest")
+				h.CommitChange("main", "bun.lock", `{"lockfileVersion":1,"workspaces":{"":{"name":"old-package"}},"packages":{}}`+"\n", "lock")
 				prepare = "commands:\n  prepare: bun install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts\n"
 				probe := `#!/bin/sh
 set -eu
 if [ "$1" = "--version" ]; then echo 1.4.5; exit 0; fi
 test "$*" = 'install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts'
 mkdir -p "$BUN_INSTALL_CACHE_DIR" node_modules
-cp bun.lock node_modules/installed
+cp '` + input + `' node_modules/installed
 echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 `
 				if mode == "bun-failure" {
@@ -676,25 +700,29 @@ echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 				if err := os.WriteFile(filepath.Join(h.BinDir, "bun"), []byte(probe), 0755); err != nil {
 					t.Fatal(err)
 				}
-				fast = "cmp bun.lock node_modules/installed"
+				fast = "cmp " + input + " node_modules/installed"
 				full = fast
 			}
 			ignore := ""
 			if mode == "green" {
 				ignore = "ignore_patterns: [excluded.txt]\n"
 			}
-			h.setTrustedConfig(ignore+prepare+fmt.Sprintf(`allow_repo_commands: true
+			budget, autoFix := 1, ""
+			if mode == "extra-error" {
+				budget, autoFix = 2, "auto_fix:\n  review: 3\n"
+			}
+			h.setTrustedConfig(ignore+prepare+autoFix+fmt.Sprintf(`allow_repo_commands: true
 no_ci: true
 review:
   rereview: delta_error_only
-  max_fix_rounds: 1
+  max_fix_rounds: %d
   fix_check: echo fast $(git rev-parse HEAD) >> '%s'; %s
 gates:
   - name: full
     after: lint
     require_success: true
     command: echo full $(git rev-parse HEAD) >> '%s'; %s
-`, events, fast, events, full), "trusted checks")
+`, budget, events, fast, events, full), "trusted checks")
 			parent := "https://github.com/example/no-mistakes.git"
 			fork := "https://github.com/example-fork/no-mistakes.git"
 			forkDir := filepath.Join(t.TempDir(), "fork.git")
@@ -742,7 +770,16 @@ exec '%s' "$@"
 			if mode == "green" {
 				h.CommitChange(branch, "excluded.txt", "private fixture before\n", "add ignored fixture")
 			}
-			h.CommitChange(branch, ".no-mistakes.yaml", ignore+prepare+format+"review:\n  fix_check: exit 73\n", "untrusted check")
+			h.CommitChange(branch, ".no-mistakes.yaml", ignore+prepare+format+autoFix+"review:\n  fix_check: exit 73\n", "untrusted check")
+			if mode == "extra-error" {
+				out, err := h.Run("axi", "run", "--intent", "Fix the broken service")
+				trace, readErr := os.ReadFile(events)
+				calls := strings.Fields(string(trace))
+				if readErr != nil || len(calls) != 4 || calls[0] != "fast" || calls[2] != "fast" || h.fixerTurns() != 2 || !strings.Contains(axiStatus(t, h), "Service is broken") {
+					t.Fatalf("a still-reported selected error must get the second fix, then stay outstanding: %s %v %s", trace, err, out)
+				}
+				return
+			}
 			if out, err := h.Run("axi", "run", "--intent", "Fix the broken service"); err != nil || !strings.Contains(out, "broken-service") {
 				t.Fatalf("initial gate: %v %s", err, out)
 			}
@@ -763,7 +800,7 @@ exec '%s' "$@"
 			if h.fixerTurns() != 1 {
 				t.Fatalf("wanted one fix: %v %s", err, out)
 			}
-			var usedDelta bool
+			var usedDelta, reviewerSawNote bool
 			for _, inv := range h.AgentInvocations() {
 				fixer := strings.Contains(inv.Prompt, fixRoundLimitFixerMarker)
 				reviewer := strings.Contains(inv.Prompt, "Review the code changes and return structured findings")
@@ -772,6 +809,9 @@ exec '%s' "$@"
 				}
 				if !fixer && !reviewer && strings.Contains(inv.Prompt, "private fallback rationale") {
 					t.Fatal("Review ignore note reached another step's agent")
+				}
+				if reviewer && strings.Contains(inv.Prompt, "private fallback rationale") {
+					reviewerSawNote = true
 				}
 				if reviewer && strings.Contains(inv.Prompt, "Delta-first re-review (") {
 					usedDelta = true
@@ -784,6 +824,9 @@ exec '%s' "$@"
 			}
 			if (mode == "green" && !usedDelta) || (mode == "fallback" && usedDelta) {
 				t.Fatalf("wrong review route for %s: delta=%t", mode, usedDelta)
+			}
+			if (mode == "green" || mode == "fallback") && !reviewerSawNote {
+				t.Fatal("the follow-up reviewer did not receive the private note")
 			}
 			trace, readErr := os.ReadFile(events)
 			if readErr != nil {
@@ -870,13 +913,44 @@ exec '%s' "$@"
 					t.Fatalf("wanted trusted warm package cache then a single cold preparation after lock change: %q %v", raw, err)
 				}
 			}
+			if mode == "bun-local" {
+				raw, err := os.ReadFile(installTrace)
+				dirs := strings.Fields(string(raw))
+				if err != nil || len(dirs) < 3 {
+					t.Fatalf("local dependency preparation must not reuse a receipt: %q %v", raw, err)
+				}
+				for _, dir := range dirs {
+					if !strings.HasPrefix(filepath.Base(dir), "cold-") {
+						t.Fatalf("local dependency used a shared cache: %s", dir)
+					}
+				}
+			}
 			if _, err := os.Stat(ghLog); err != nil {
 				log, _ := h.Run("axi", "logs", "--step", "pr", "--full")
 				t.Fatalf("no PR submitted: %s\n%s", log, out)
 			}
 			body := createdPRBody(t, readGHStubInvocations(t, ghLog))
-			if !strings.Contains(body, "Disclosed for follow-up") || !strings.Contains(body, "Check the fallback later") || strings.Contains(body, "private fallback rationale") {
+			_, disclosed, hasDisclosures := strings.Cut(body, "Disclosed for follow-up")
+			disclosed, _, _ = strings.Cut(disclosed, "</details>")
+			if !hasDisclosures || !strings.Contains(disclosed, "Check the fallback later") || strings.Contains(body, "private fallback rationale") || strings.Contains(disclosed, "Deliberate fallback") {
 				t.Fatalf("unexpected PR disclosure: %s", body)
+			}
+			if mode == "green" {
+				if reply, err := h.Run("eval", "capture", run.ID); err != nil {
+					t.Fatalf("capture published review: %v %s", err, reply)
+				}
+				paths, _ := filepath.Glob(filepath.Join(h.NMHome, "eval", "cases", "*", "original", "rounds.json"))
+				var foundDisclosure bool
+				for _, path := range paths {
+					raw, err := os.ReadFile(path)
+					if err != nil || strings.Contains(string(raw), "private fallback rationale") {
+						t.Fatalf("portable review leaked its private note: %v %s", err, raw)
+					}
+					foundDisclosure = foundDisclosure || strings.Contains(string(raw), "Check the fallback later")
+				}
+				if !foundDisclosure {
+					t.Fatal("portable review did not capture the surviving disclosure")
+				}
 			}
 			t.Logf("published %s; checks: %s", run.HeadSHA, trace)
 		})
