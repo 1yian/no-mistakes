@@ -59,6 +59,7 @@ type StepRound struct {
 	// deliberately left unselected.
 	SelectedFindingIDs *string
 	ResponseOrigin     types.ResponseOrigin
+	IgnoreReasons      *string
 	SelectionSource    *string
 	// FixSummary, when non-nil, records a fix round's result.
 	FixSummary      *string
@@ -67,10 +68,10 @@ type StepRound struct {
 	CreatedAt       int64
 }
 
-const roundReadColumns = "id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_summary, repair_published, duration_ms, created_at, response_origin"
+const roundReadColumns = "id, step_result_id, round, trigger_type, findings_json, reviewed_head_sha, starting_head_sha, trusted_config_sha, global_config_yaml, repo_config_yaml, user_findings_json, selected_finding_ids, selection_source, fix_summary, repair_published, duration_ms, created_at, response_origin, ignore_reasons"
 
 func roundScanTargets(r *StepRound) []any {
-	return []any{&r.ID, &r.StepResultID, &r.Round, &r.Trigger, &r.FindingsJSON, &r.ReviewedHeadSHA, &r.StartingHeadSHA, &r.TrustedConfigSHA, &r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON, &r.SelectedFindingIDs, &r.SelectionSource, &r.FixSummary, &r.RepairPublished, &r.DurationMS, &r.CreatedAt, &r.ResponseOrigin}
+	return []any{&r.ID, &r.StepResultID, &r.Round, &r.Trigger, &r.FindingsJSON, &r.ReviewedHeadSHA, &r.StartingHeadSHA, &r.TrustedConfigSHA, &r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON, &r.SelectedFindingIDs, &r.SelectionSource, &r.FixSummary, &r.RepairPublished, &r.DurationMS, &r.CreatedAt, &r.ResponseOrigin, &r.IgnoreReasons}
 }
 
 // StepRoundStats summarizes execution rounds for a step. It lets status
@@ -260,13 +261,17 @@ func (d *DB) SetStepRoundUserDecision(id string, selectedFindingIDs *string, sou
 	if len(origins) > 0 {
 		origin = origins[0].OrUnknown()
 	}
+	return d.SetRoundDecision(id, selectedFindingIDs, source, userFindingsJSON, origin, nil)
+}
+
+func (d *DB) SetRoundDecision(id string, selectedFindingIDs *string, source string, userFindingsJSON *string, origin types.ResponseOrigin, reasons *string) error {
 	var selectionSource *string
 	if selectedFindingIDs != nil && *selectedFindingIDs != "" && source != "" {
 		selectionSource = &source
 	}
 	if _, err := d.sql.Exec(
-		`UPDATE step_rounds SET selected_finding_ids = ?, selection_source = ?, user_findings_json = ?, response_origin = ? WHERE id = ?`,
-		selectedFindingIDs, selectionSource, userFindingsJSON, origin, id,
+		`UPDATE step_rounds SET selected_finding_ids = ?, selection_source = ?, user_findings_json = ?, response_origin = ?, ignore_reasons=COALESCE(?,ignore_reasons) WHERE id = ?`,
+		selectedFindingIDs, selectionSource, userFindingsJSON, origin, reasons, id,
 	); err != nil {
 		return fmt.Errorf("set step round user decision: %w", err)
 	}

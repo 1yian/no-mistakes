@@ -145,6 +145,8 @@ no-mistakes eval run \
   --repeats 3
 ```
 
+Add `--rereview delta_error_only` to replay the delta-first policy against captured fix rounds. This distinguishes the policy in the candidate name without changing the case or enabling it in the repository. Initial reviews remain full. Check `delta_review` in each saved evaluation: incomplete provenance or an unsuitable patch falls back to full. Replays skip the fixer and coverage completion, so they measure reviewer output, not fix quality or gate behavior. Disclosed findings count in scoring.
+
 A candidate is `agent,model=<model>[,effort=<level>]`. The fields are the same harness-neutral knobs [`agent_config`](/no-mistakes/reference/global-config/#agent_config) exposes to the pipeline, and they resolve through the same per-harness mapping, so a candidate can express exactly what a real run can. `model` is mandatory - a comparison that inherited whatever default the harness happened to resolve would not be reproducible - while `effort` is optional and one of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
 When a harness reports the model it served, replay verifies the model name against the requested candidate. Only the final segment after `/` is compared; provider metadata and preceding path segments are ignored. For example, Pi may report model `grok-4.6` and provider `xai` for a candidate requested as `openai/grok-4.6`. That is a match, while a different model name fails the replay. Keep the provider-qualified candidate rather than reducing it to a bare-model workaround.

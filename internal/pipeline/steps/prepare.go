@@ -32,14 +32,33 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 	if prepareCmd == "" {
 		return nil
 	}
-	return sctx.Shared.EnsurePrepared(func() error {
+	key := prepareCmd + "\n"
+	var bun *bunPreparation
+	if sctx.Config.Commands.TrustedBun {
+		var err error
+		bun, err = planBunPreparation(sctx)
+		if err != nil {
+			return err
+		}
+		key += bun.key + "\n"
+	}
+	memoryKey := key
+	if bun != nil {
+		memoryKey = ""
+	}
+	return sctx.Shared.EnsurePrepared(memoryKey, func() error {
 		marker, err := preparationMarkerPath(sctx.Ctx, sctx.WorkDir)
 		if err != nil {
 			return err
 		}
-		if _, err := os.Stat(marker); err == nil {
-			sctx.Log("dependencies already prepared for this worktree")
-			return nil
+		if payload, err := os.ReadFile(marker); err == nil {
+			if string(payload) == key && (bun == nil || bun.installed()) {
+				sctx.Log("dependencies already prepared for this worktree")
+				return nil
+			}
+			if err := os.Remove(marker); err != nil {
+				return fmt.Errorf("invalidate preparation marker: %w", err)
+			}
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("read preparation marker: %w", err)
 		}
@@ -61,7 +80,14 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 
 		sctx.Log(fmt.Sprintf("preparing dependencies once for this worktree: %s", prepareCmd))
 		started := time.Now()
-		output, exitCode, commandErr := runRepositoryCommand(sctx, "prepare", prepareCmd)
+		var output string
+		var exitCode int
+		var commandErr error
+		if bun != nil {
+			output, exitCode, commandErr = bun.install(sctx, prepareCmd)
+		} else {
+			output, exitCode, commandErr = runRepositoryCommand(sctx, "prepare", prepareCmd)
+		}
 		if output != "" {
 			logCommandOutput(sctx, output, "Prepare", logStep)
 		}
@@ -88,7 +114,7 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 		if err := errors.Join(commandErr, cleanupErr, restoreErr); err != nil {
 			return err
 		}
-		if err := os.WriteFile(marker, []byte(prepareCmd+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(marker, []byte(key), 0o600); err != nil {
 			return fmt.Errorf("write preparation marker: %w", err)
 		}
 		return nil

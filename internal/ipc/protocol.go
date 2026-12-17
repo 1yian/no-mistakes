@@ -356,6 +356,7 @@ type RespondParams struct {
 	Action           types.ApprovalAction `json:"action"`
 	FindingIDs       []string             `json:"finding_ids,omitempty"`
 	IgnoreFindingIDs []string             `json:"ignore_finding_ids,omitempty"`
+	IgnoreReasons    map[string]string    `json:"ignore_reasons,omitempty"`
 	Instructions     map[string]string    `json:"instructions,omitempty"`
 	// InstructionsFromDriver marks Instructions as an agent driver's fix
 	// guidance rather than the user's own words.

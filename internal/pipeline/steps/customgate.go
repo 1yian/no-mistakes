@@ -1,6 +1,7 @@
 package steps
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -36,7 +37,75 @@ func (s *CustomGateStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutc
 	if err != nil {
 		return nil, err
 	}
-	return s.executeCommand(sctx, fixSummary)
+	if !s.Gate.RequireSuccess {
+		return s.executeCommand(sctx, fixSummary)
+	}
+	head := sctx.Run.HeadSHA
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, err
+	}
+	proof := gateProof(s.Gate, head)
+	done, err := sctx.DB.HasGateProof(sctx.Run.ID, s.Name(), proof, false)
+	if err != nil {
+		return nil, err
+	}
+	if done {
+		sctx.Log("required gate already passed at " + head)
+		return &pipeline.StepOutcome{FixSummary: fixSummary}, nil
+	}
+	if err := ensurePrepared(sctx, s.Name()); err != nil {
+		return nil, err
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, err
+	}
+	result, err := s.executeCommand(sctx, fixSummary)
+	if err != nil {
+		return nil, err
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, fmt.Errorf("required gate changed its inputs: %w", err)
+	}
+	if result.NeedsApproval || result.ExitCode != 0 || result.Skipped || hasBlockingFindingsJSONForGate(result.Findings) {
+		result.NeedsApproval = true
+		return result, nil
+	}
+	if err := sctx.DB.RecordGateProof(sctx.Run.ID, sctx.StepResultID, proof); err != nil {
+		return nil, err
+	}
+	sctx.Log("required gate passed at " + head)
+	return result, nil
+}
+
+func hasBlockingFindingsJSONForGate(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	f, err := types.ParseFindingsJSON(raw)
+	return err != nil || types.HasAskUserFindings(f) || hasBlockingFindings(f.Items) || len(types.AutoFixableFindings(f).Items) > 0
+}
+
+func gateProof(g config.Gate, head string) string {
+	raw, _ := json.Marshal(g)
+	return fmt.Sprintf("%s:%x", head, sha256.Sum256(raw))
+}
+
+func requireFinalGate(sctx *pipeline.StepContext, head string) error {
+	g := sctx.Config.RequiredGate()
+	if g == nil {
+		return nil
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return err
+	}
+	ok, err := sctx.DB.HasGateProof(sctx.Run.ID, g.StepName(), gateProof(*g, head), true)
+	if err != nil {
+		return fmt.Errorf("check required gate: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("refusing publication: required gate %q has not passed at %s", g.Name, head)
+	}
+	return nil
 }
 
 // runFixTurn repairs the worktree when the gate's park was answered with `fix`,

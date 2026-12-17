@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -62,6 +63,7 @@ func (f *FixInstructions) driverNotes() map[string]string {
 }
 
 type approvalResponse struct {
+	ignoreReasons      *string
 	origin             types.ResponseOrigin
 	action             types.ApprovalAction
 	findingIDs         []string
@@ -303,8 +305,9 @@ func (e *Executor) Respond(step types.StepName, action types.ApprovalAction, fin
 // complete-coverage binding. An omitted origin is unknown, including direct
 // executor responses that did not come from an IPC client.
 type ResponseOptions struct {
-	Origin   types.ResponseOrigin
-	Coverage *ipc.CoverageBinding
+	IgnoreReasons map[string]string
+	Origin        types.ResponseOrigin
+	Coverage      *ipc.CoverageBinding
 }
 
 // RespondWithOverrides is like Respond but also carries explicit declines,
@@ -322,6 +325,9 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 	var option ResponseOptions
 	if len(options) > 0 {
 		option = options[0]
+	}
+	if len(option.IgnoreReasons) > 0 && (step != types.StepReview || action != types.ActionFix) {
+		return RespondDispositions{}, fmt.Errorf("ignore reasons require a Review fix response")
 	}
 	coverage := []*ipc.CoverageBinding{option.Coverage}
 	if approvalReason != "" && action != types.ActionAbort && (step != types.StepTest || action != types.ActionApprove) {
@@ -358,6 +364,10 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 	if step != e.waitingStep {
 		e.mu.Unlock()
 		return RespondDispositions{}, fmt.Errorf("step mismatch: responding to %q but %q is awaiting approval", step, e.waitingStep)
+	}
+	if g := e.config.RequiredGate(); g != nil && step == g.StepName() && action != types.ActionFix && action != types.ActionAbort {
+		e.mu.Unlock()
+		return RespondDispositions{}, &RespondRefusal{Message: "required gate must pass on the exact publication head", Help: "Fix and rerun this gate, or abort."}
 	}
 	obligation, err := e.db.CIRepairObligation(e.runID)
 	if err != nil {
@@ -465,6 +475,18 @@ func (e *Executor) RespondWithOverrides(step types.StepName, action types.Approv
 		// the round would record the real finding as declined.
 		response.findingIDs = split.Fixed
 		response.ignoreFindingIDs = split.Ignored
+		var priorNotes *string
+		for _, r := range rounds {
+			if r.ID == e.waitingRoundID {
+				priorNotes = r.IgnoreReasons
+			}
+		}
+		notes, err := ignoreNotes(split.Ignored, option.IgnoreReasons, priorNotes)
+		if err != nil {
+			e.mu.Unlock()
+			return RespondDispositions{}, err
+		}
+		response.ignoreReasons = notes
 		previous := ""
 		for _, round := range rounds {
 			if round.ID != e.waitingRoundID || !humanDecidedRound(round) || round.SelectedFindingIDs == nil {
@@ -769,7 +791,8 @@ func (e *Executor) initializeRunScopes(runID string) {
 }
 
 type stepExecutionState struct {
-	fixing bool
+	ignoredIDs []string
+	fixing     bool
 	// skipFixExecution replays an already-completed fix round's review turn
 	// only, mirroring what the live loop sets alongside an answer. It exists so
 	// a recovered answer round can inherit its gate's fix-round context without
@@ -1105,6 +1128,7 @@ func (e *Executor) Resume(ctx context.Context, run *db.Run, repo *db.Repo, workD
 			e.emitStepEventWithFindingsAndError(ipc.EventStepCompleted, run, repo, gate.step.Name(), string(types.StepStatusFixing), "", "", nil)
 			state.fixing = true
 			state.previousFindings = merged
+			state.ignoredIDs = response.ignoreFindingIDs
 			state.deferredFindings = excludeFindingsJSON(gate.findings, findingIDList(selected))
 			state.outstandingFindings = outstandingFindings
 			state.selectedOutstandingIDs = selectedOutstandingIDs
@@ -1345,12 +1369,26 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 	finalExitCode := 0
 	autoFixLimit := e.autoFixLimit(stepName)
 	maxReviewFixRounds, reviewFixRounds := 0, 0
+	var reviewPolicy config.ReviewFixPolicy
 	if stepName == types.StepReview {
 		// Resolve once before any agent runs. Legacy/recovered steps retain
 		// their old unbounded contract; existing pins never change.
 		limit := 0
 		if state.roundNum == 0 && !state.fixing && e.config != nil {
 			limit = e.config.Review.MaxFixRounds
+			reviewPolicy = e.config.Review.ReviewFixPolicy
+		}
+		if e.config != nil {
+			payload, _ := json.Marshal(reviewPolicy)
+			pinned, err := e.db.PinReviewFixPolicy(sr.ID, string(payload))
+			if err != nil {
+				return false, "", err
+			}
+			var saved *config.ReviewFixPolicy
+			if err := json.Unmarshal([]byte(pinned), &saved); err != nil || saved == nil || saved.Validate() != nil {
+				return false, "", fmt.Errorf("invalid pinned Review fix policy")
+			}
+			reviewPolicy = *saved
 		}
 		if err := e.db.PinReviewMaxFixRounds(sr.ID, limit); err != nil {
 			return false, "", err
@@ -1572,6 +1610,7 @@ func (e *Executor) executeStep(ctx context.Context, step Step, sr *db.StepResult
 		GateDir:              e.paths.RepoDir(repo.ID),
 		Agent:                stepAgent,
 		Config:               e.config,
+		ReviewPolicy:         reviewPolicy,
 		ForgeContext:         e.forge,
 		DB:                   e.db,
 		StepResultID:         sr.ID,
@@ -1786,6 +1825,10 @@ rounds:
 					writeLog(fmt.Sprintf("answers retracted finding %s: %s", w.ID, safeurl.RedactText(reason)))
 				}
 			}
+			if outcome.DeltaReview {
+				outstandingFindings = excludeFindingsJSON(outstandingFindings, excludeFindingIDs(state.ignoredIDs, selectedOutstandingIDs))
+			}
+			state.ignoredIDs = nil
 			outstandingFindings = resolveVerifiedFindingsJSON(outstandingFindings, pendingVerificationIDs, outcome.ReviewedPaths, outcome.ReviewablePaths, verificationFindings)
 			pendingVerificationIDs = retainFindingIDs(outstandingFindings, pendingVerificationIDs)
 			selectedOutstandingIDs = retainFindingIDs(outstandingFindings, selectedOutstandingIDs)
@@ -1844,7 +1887,7 @@ rounds:
 			inserted, dbErr = e.db.InsertStepRoundWithRepair(sr.ID, roundNum, roundTrigger, findingsPtr, fixSummaryPtr, outcome.RepairPublished, roundDuration)
 		}
 		if dbErr != nil {
-			if maxReviewFixRounds > 0 {
+			if maxReviewFixRounds > 0 || outcome.DeltaReview {
 				return false, "", fmt.Errorf("persist bounded Review round: %w", dbErr)
 			}
 			currentRoundID = roundInsertID(currentRoundID, inserted, dbErr)
@@ -1864,6 +1907,9 @@ rounds:
 		// This runs before the NeedsApproval check so that all severity
 		// levels (including "info") get a chance at automatic fixing.
 		autoFixable := outcome.AutoFixable
+		if outcome.DeltaReview && (hasAskUserFindingsJSON(effectiveFindings) || len(pendingVerificationIDs) > 0) {
+			autoFixable = false
+		}
 		if stepName.IsCustomGate() {
 			autoFixable = gateAutoFixEligible(roundFindings, sctx.PreviousFindings, sctx.DeferredFindings, sctx.Fixing)
 		}
@@ -2044,6 +2090,7 @@ rounds:
 				sctx.SkipFixExecution = false
 				selectedFindings, mergedFindings, normalizedOutstanding, selectedForPersistence := normalizeFixSelection(effectiveFindings, response, carryFindings)
 				sctx.PreviousFindings = mergedFindings
+				state.ignoredIDs = response.ignoreFindingIDs
 				sctx.DeferredFindings = excludeFindingsJSON(effectiveFindings, findingIDList(selectedFindings))
 				if carryFindings {
 					// APPEND-ONLY: the selection is additionally handed to the fixer
@@ -2246,7 +2293,7 @@ func (e *Executor) persistResponseDecision(step types.StepName, response approva
 	idsJSON := marshalFindingIDs(combineSelectedFindingIDs(response.findingIDs, persisted))
 	if idsJSON == "" {
 		if len(response.ignoreFindingIDs) > 0 {
-			if err := e.db.SetStepRoundDeclined(e.waitingRoundID, response.origin); err != nil {
+			if err := e.db.SetRoundDecline(e.waitingRoundID, response.origin, response.ignoreReasons); err != nil {
 				return fmt.Errorf("record the response's declines: %w", err)
 			}
 			return nil
@@ -2254,7 +2301,7 @@ func (e *Executor) persistResponseDecision(step types.StepName, response approva
 		// A fix response with nothing to select still has caller provenance.
 		return e.db.SetStepResponseOrigin(e.waitingStepResultID, response.origin)
 	}
-	if err := e.db.SetStepRoundUserDecision(e.waitingRoundID, &idsJSON, db.RoundSelectionSourceUser, &persisted, response.origin); err != nil {
+	if err := e.db.SetRoundDecision(e.waitingRoundID, &idsJSON, db.RoundSelectionSourceUser, &persisted, response.origin, response.ignoreReasons); err != nil {
 		return fmt.Errorf("record the response's selection: %w", err)
 	}
 	return nil

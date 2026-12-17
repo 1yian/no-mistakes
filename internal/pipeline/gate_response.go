@@ -3,11 +3,46 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/intent"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
+
+func ignoreNotes(ignored []string, reasons map[string]string, prior *string) (*string, error) {
+	if len(reasons) == 0 {
+		return nil, nil
+	}
+	notes := map[string]string{}
+	if prior != nil && (json.Unmarshal([]byte(*prior), &notes) != nil || notes == nil) {
+		return nil, fmt.Errorf("cannot read prior ignore reasons")
+	}
+	for id, note := range reasons {
+		if !slices.Contains(ignored, id) {
+			return nil, fmt.Errorf("ignore reason must name an explicitly ignored finding: %q", id)
+		}
+		note = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return ' '
+			}
+			return r
+		}, note)
+		note = intent.RedactSecrets(intent.StripAdversarial(strings.Join(strings.Fields(note), " ")))
+		if note == "" || len(note) > 512 {
+			return nil, fmt.Errorf("ignore reason must be 1-512 bytes")
+		}
+		notes[id] = note
+	}
+	raw, _ := json.Marshal(notes)
+	if len(raw) > 4096 {
+		return nil, fmt.Errorf("ignore reasons exceed 4096 bytes")
+	}
+	value := string(raw)
+	return &value, nil
+}
 
 // RespondDispositions is what a gate response actually recorded, reported back
 // to the caller so a driver sees an inverted or surprising decision

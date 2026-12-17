@@ -1201,6 +1201,18 @@ func formatTestingDuration(ms int64) string {
 func buildStepEntry(sr *db.StepResult, rounds []*db.StepRound, flavor prBodyFlavor) (statusLine, detailBlock string) {
 	name := stepDisplayName(sr.StepName)
 	buildDetail := func(line string) (string, string) {
+		if sr.StepName == types.StepReview {
+			n := 0
+			for _, r := range rounds {
+				if r.FindingsJSON != nil {
+					f, _ := types.ParseFindingsJSON(*r.FindingsJSON)
+					n += len(f.Disclosures)
+				}
+			}
+			if n > 0 {
+				line += fmt.Sprintf(" · disclosed: %d", n)
+			}
+		}
 		return line, buildStepDetails(line, sr, rounds, flavor)
 	}
 
@@ -1497,6 +1509,14 @@ func buildStepDetails(summaryLine string, sr *db.StepResult, rounds []*db.StepRo
 			continue
 		}
 
+		if sr.StepName == types.StepReview && len(findings.Disclosures) > 0 {
+			inner.WriteString("Disclosed for follow-up (nonblocking):\n\n")
+			writeFindingItems(&inner, sr, &types.Findings{Items: findings.Disclosures}, flavor)
+			inner.WriteString("\n")
+			if len(findings.Items) == 0 {
+				continue
+			}
+		}
 		if len(findings.Items) == 0 {
 			if isFixRound {
 				inner.WriteString("✅ Re-checked - no issues remain.\n")

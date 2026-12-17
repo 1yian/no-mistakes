@@ -30,6 +30,7 @@ var ErrParkedAtShutdown = errors.New("run left parked at an approval gate by dae
 
 // StepContext provides shared resources to pipeline steps during execution.
 type StepContext struct {
+	ReviewPolicy     config.ReviewFixPolicy
 	Ctx              context.Context
 	Run              *db.Run
 	Repo             *db.Repo
@@ -193,6 +194,7 @@ func (sctx *StepContext) RunAgentSession(role SessionRole, opts agent.RunOpts) (
 
 // StepOutcome is the result of executing a pipeline step.
 type StepOutcome struct {
+	DeltaReview   bool
 	CIReadyNoCI   *bool
 	NeedsApproval bool // whether the step pauses for user action
 	AutoFixable   bool

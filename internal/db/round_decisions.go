@@ -46,7 +46,7 @@ func (d *DB) GetBranchDecisionRounds(repoID, branch, excludeRunID string, limit 
 		        sr.reviewed_head_sha, sr.starting_head_sha, sr.trusted_config_sha,
 		        sr.global_config_yaml, sr.repo_config_yaml, sr.user_findings_json,
 		        sr.selected_finding_ids, sr.selection_source, sr.fix_summary,
-		        sr.duration_ms, sr.created_at, sr.response_origin,
+		        sr.duration_ms, sr.created_at, sr.response_origin, sr.ignore_reasons,
 		        res.step_name, res.run_id
 		   FROM step_rounds sr
 		   JOIN step_results res ON res.id = sr.step_result_id
@@ -74,7 +74,7 @@ func (d *DB) GetBranchDecisionRounds(repoID, branch, excludeRunID string, limit 
 			&r.ReviewedHeadSHA, &r.StartingHeadSHA, &r.TrustedConfigSHA,
 			&r.GlobalConfigYAML, &r.RepoConfigYAML, &r.UserFindingsJSON,
 			&r.SelectedFindingIDs, &r.SelectionSource, &r.FixSummary,
-			&r.DurationMS, &r.CreatedAt, &r.ResponseOrigin,
+			&r.DurationMS, &r.CreatedAt, &r.ResponseOrigin, &r.IgnoreReasons,
 			&entry.StepName, &entry.RunID,
 		); err != nil {
 			return nil, false, fmt.Errorf("scan branch decision round: %w", err)
@@ -106,14 +106,18 @@ func (d *DB) SetStepRoundDeclined(id string, origins ...types.ResponseOrigin) er
 	if len(origins) > 0 {
 		origin = origins[0].OrUnknown()
 	}
+	return d.SetRoundDecline(id, origin, nil)
+}
+
+func (d *DB) SetRoundDecline(id string, origin types.ResponseOrigin, reasons *string) error {
 	declined := DeclinedSelectionJSON
 	if _, err := d.sql.Exec(
 		`UPDATE step_rounds
 		    SET selected_finding_ids = CASE WHEN selection_source IS NULL THEN ? ELSE selected_finding_ids END,
 		        selection_source = CASE WHEN selection_source IS NULL THEN ? ELSE selection_source END,
-		        response_origin = ?
+		        response_origin = ?, ignore_reasons=COALESCE(?,ignore_reasons)
 		  WHERE id = ? AND (selection_source IS NULL OR selection_source = ?)`,
-		declined, RoundSelectionSourceUserDeclined, origin, id, RoundSelectionSourceUserDeclined,
+		declined, RoundSelectionSourceUserDeclined, origin, reasons, id, RoundSelectionSourceUserDeclined,
 	); err != nil {
 		return fmt.Errorf("set step round declined: %w", err)
 	}

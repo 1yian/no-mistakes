@@ -261,6 +261,7 @@ func newEvalRunCmd() *cobra.Command {
 	var cases string
 	var candidateRaw string
 	var repeats int
+	var rereview string
 	cmd := &cobra.Command{
 		Use:   "run --cases <all|labeled|diversified|tune> --candidate <agent,model=...[,effort=...]>",
 		Short: "Replay captured review passes and score findings against gold",
@@ -281,6 +282,7 @@ func newEvalRunCmd() *cobra.Command {
 				Set:       cases,
 				Candidate: candidate,
 				Repeats:   repeats,
+				Rereview:  rereview,
 				OnPlan: func(session eval.Session, planned []eval.Case) {
 					caseCount = len(planned)
 					fmt.Fprintf(out, "replaying %d case(s) x %d repeat(s) with %s on %s (cohort %s)\n\n",
@@ -303,6 +305,7 @@ func newEvalRunCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&cases, "cases", "", "case set: all, labeled (finding-level gold), diversified (official gold-only holdout), or tune")
 	cmd.Flags().StringVar(&candidateRaw, "candidate", "", eval.CandidateUsage())
+	cmd.Flags().StringVar(&rereview, "rereview", "", "override the captured review policy for this replay only (delta_error_only)")
 	cmd.Flags().IntVar(&repeats, "repeats", 3, "replays per case (minimum 1)")
 	_ = cmd.MarkFlagRequired("cases")
 	_ = cmd.MarkFlagRequired("candidate")

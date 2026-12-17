@@ -823,7 +823,7 @@ func ciHeadAwaitsRecording(sctx *pipeline.StepContext, headSHA string) bool {
 // config). The repair recorder uses it to choose immediate publication or
 // revalidation, and the CI monitor logs the resolved policy.
 func ciRevalidatesRepairs(sctx *pipeline.StepContext) bool {
-	return sctx.Config != nil && sctx.Config.CI.RevalidateRepairs
+	return sctx.Config != nil && (sctx.Config.CI.RevalidateRepairs || sctx.Config.RequiredGate() != nil)
 }
 
 // ciRepairPolicyDescription names the configured policy in the CI step log, so

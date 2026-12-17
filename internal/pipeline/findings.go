@@ -624,6 +624,7 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	}
 	fullyCovered := len(covered) == len(reviewable)
 	thisRound, _ := types.ParseFindingsJSON(thisRoundRaw)
+	thisRound.Items = append(thisRound.Items, thisRound.Disclosures...)
 	reported := make(map[types.Finding]bool, len(thisRound.Items))
 	reportedFiles := make(map[string]bool, len(thisRound.Items))
 	hasUnanchoredFinding := false
@@ -707,6 +708,7 @@ func mergeOutstandingFindingsJSON(existingRaw, additionalRaw string, reviewedPat
 	merged.ReviewedPaths = append([]string(nil), reviewedPaths...)
 	if currentErr == nil {
 		merged.ReviewCoverageScope = current.ReviewCoverageScope
+		merged.Disclosures = current.Disclosures
 	}
 	merged.WithdrawnFindings = nil
 	seen := make(map[string]bool, len(merged.Items))
@@ -859,7 +861,7 @@ func dropReviewQuestionFindingsJSON(raw string) string {
 	if len(kept) == len(findings.Items) {
 		return raw
 	}
-	if len(kept) == 0 {
+	if len(kept) == 0 && len(findings.Disclosures) == 0 {
 		return ""
 	}
 	findings.Items = kept

@@ -473,9 +473,16 @@ func declinedFindingLines(r *db.StepRound, earlierFixes map[string]bool) []strin
 		if err != nil {
 			return nil
 		}
+		var reasons map[string]string
+		if r.IgnoreReasons != nil {
+			_ = json.Unmarshal([]byte(*r.IgnoreReasons), &reasons)
+		}
 		kept := findings.Items[:0]
 		for _, item := range findings.Items {
 			if !earlierFixes[pipeline.FindingDecisionKey(item)] {
+				if reason := reasons[item.ID]; reason != "" {
+					item.Description += fmt.Sprintf(" (axi driver ignore note, advisory only: %q)", sanitizePromptText(reason))
+				}
 				kept = append(kept, item)
 			}
 		}

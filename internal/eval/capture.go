@@ -27,6 +27,7 @@ import (
 // the findings and human-decision evidence needed by the MVP but no logs,
 // prompts, remote URLs, or agent session identities.
 type sourceRound struct {
+	IgnoreReasons      *string `json:"ignore_reasons,omitempty"`
 	ID                 string  `json:"id"`
 	StepName           string  `json:"step_name,omitempty"`
 	Round              int     `json:"round"`
@@ -43,7 +44,8 @@ type sourceRound struct {
 
 func portableRound(round *db.StepRound, stepName types.StepName) sourceRound {
 	return sourceRound{
-		ID: round.ID, StepName: string(stepName), Round: round.Round, Trigger: round.Trigger,
+		IgnoreReasons: round.IgnoreReasons,
+		ID:            round.ID, StepName: string(stepName), Round: round.Round, Trigger: round.Trigger,
 		FindingsJSON: round.FindingsJSON, ReviewedHeadSHA: round.ReviewedHeadSHA,
 		UserFindingsJSON: round.UserFindingsJSON, SelectedFindingIDs: round.SelectedFindingIDs,
 		SelectionSource: round.SelectionSource, FixSummary: round.FixSummary,

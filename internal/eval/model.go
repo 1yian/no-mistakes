@@ -301,6 +301,7 @@ type Case struct {
 // Confusion-matrix fields are finding-level: unmatched candidate findings stay
 // in Pending and are never treated as false positives.
 type Evaluation struct {
+	DeltaReview       bool   `json:"delta_review,omitempty"`
 	ID                string `json:"id"`
 	SessionID         string `json:"session_id"`
 	CaseID            string `json:"case_id"`

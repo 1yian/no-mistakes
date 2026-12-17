@@ -107,6 +107,10 @@ The integration branch used below is the effective PR base described in the scop
 
 ## Review
 
+With [delta-first verification](/no-mistakes/reference/repo-config/#reviewrereview), the first review stays full. The fixer gets bounded, numbered context from the selected findings' starting commit and nearby diff hunks, with independent tool calls batched where safe. For an eligible follow-up, a fresh reviewer starts from the previous checklist, decisions and fix diff. It still has to judge every current reviewable path. Missing provenance, incomplete previous coverage, a dirty tree, or a patch that cannot be included safely reverts to full review. No old path coverage transfers to the new commit.
+
+On the delta path only, ordinary new warnings and information are nonblocking PR disclosures. Errors remain eligible for fixes under the normal policy. Protected paths, unresolved selections, incomplete coverage and requests for a decision still block advancement. A disclosure on a selected path does not establish that the original concern was fixed. This does not change Test, Lint or CI.
+
 AI code review of your diff. This is probabilistic evidence, not a security or compliance certification, and does not replace deterministic repository-owned authorization and privacy tests, static analysis, threat modeling, or human security review.
 
 **Behavior:**

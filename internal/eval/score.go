@@ -40,7 +40,8 @@ type Score struct {
 // needed. Headline recall uses the full cascade; exact vs fuzzy counts are
 // reported separately so a threshold change is visible.
 func ScoreCandidate(labels Labels, findingsJSON string) Score {
-	candidate := parseFindingItems(findingsJSON)
+	reported, _ := types.ParseFindingsJSON(findingsJSON)
+	candidate := append(reported.Items, reported.Disclosures...)
 	goldFindings := labels.ActiveFindings()
 	assigned := assignMatches(goldFindings, candidate)
 	used := make([]bool, len(candidate))

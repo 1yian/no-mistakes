@@ -431,7 +431,9 @@ Optional dependency-preparation command for isolated run worktrees. Run via the 
 When set, no-mistakes runs this command before the first configured Test, Lint, or Format command that the pipeline reaches, including machine-local additional Test or Lint checks.
 By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and both [`test.prepare`](#testprepare) and [`review.prepare`](#reviewprepare) are false, `commands.prepare` alone does nothing.
 Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset, and trusted `review.prepare: true` triggers it before the first Review fix turn.
-A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery.
+A successful result is shared by later commands in that isolated worktree, including after daemon recovery, while the preparation command stays the same. A configured [Review fix check](#reviewfix_check) and a [required final gate](#gates) also trigger preparation.
+
+For a single-package Bun repository that does not need install scripts, the trusted command `bun install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts` opts into a private Bun package cache. Each worktree gets its own copied dependencies. The cache key includes the repository, platform, Bun version and tracked dependency inputs. Changed inputs invalidate the worktree receipt; a branch with dependency inputs different from the trusted version installs cold instead of writing to the shared cache. Keep `node_modules` ignored and use a different prepare command for workspaces or repositories that need lifecycle scripts.
 The dependent step log records the preparation command, output, and elapsed preparation time.
 A non-zero exit or launch failure fails that step before its command runs.
 
@@ -543,6 +545,29 @@ When the final allowed rereview leaves findings, Review **parks** with every rem
 The limit is pinned before Review starts and survives daemon recovery and validation restarts in that run. Editing config does not extend or reduce an active run's budget. A new run gets a fresh budget; a run already in Review before this feature remains unbounded. The pushed branch cannot set, change, or remove the limit, even with `allow_repo_commands: true`. Negative and non-integer values fail configuration loading.
 
 This is a round-count budget, not a cumulative time or token budget, a change to rereview scope, or a cancellation/custody mechanism. Other steps are unaffected.
+
+### review.rereview
+
+Optional. Leave unset for a full review each time. The only alternate value, `delta_error_only`, opts into [delta-first verification](/no-mistakes/reference/pipeline-steps/#review). The initial review is unchanged. Later fix rounds still need a fresh judgment on every reviewable path. Ordinary new advisories go into the PR rather than another fix round.
+
+### review.fix_check
+
+Optional shell command. Run one focused check after a Review fix, before rereview. With this setting the pipeline prepares dependencies before the fixer, tells it not to duplicate verification, and checks the resulting clean commit itself. A failed check parks Review. Failure to launch, or a check that changes the worktree or HEAD, fails the step.
+
+Both settings are pinned at Review start from the trusted default branch only, even with `allow_repo_commands: true`. Neither changes the automatic budget or the total fix limit. To pair the focused check with a single mandatory full suite on the final commit:
+
+```yaml
+review:
+  rereview: delta_error_only
+  fix_check: bun run typecheck
+gates:
+  - name: full-e2e
+    after: lint
+    command: bun run e2e
+    require_success: true
+```
+
+Keep live Test scenarios enabled. Do not also configure the full command in Test or run a mutating formatter after the final gate.
 
 ### review.prepare
 
@@ -662,6 +687,8 @@ gates:
 ```
 
 A gate runs its command in the run worktree through the platform shell, `sh -c` on POSIX or `cmd.exe /c` on Windows. A command that ignores `NO_MISTAKES_FINDINGS_FILE` passes on exit code 0 and reports one error finding on a non-zero exit, as before. Agent gates are not supported. An entry with `instructions` fails config parsing so it cannot be mistaken for a command gate.
+
+Set `require_success: true` only on the last gate, anchored after Lint. This prepares dependencies and requires a successful command with no blocking findings on the exact clean publication commit. The run records success against that gate and commit, so a resume at the same commit does not repeat a green check. A failed required gate cannot be approved or skipped. A missing or stale receipt, including a new formatting commit at Push, prevents publication. Other gates retain their usual approval behavior.
 
 #### Structured findings
 
