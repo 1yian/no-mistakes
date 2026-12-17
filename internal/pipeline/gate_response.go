@@ -3,11 +3,46 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/kunchenguid/no-mistakes/internal/db"
+	"github.com/kunchenguid/no-mistakes/internal/intent"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
+
+func ignoreNotes(ignored []string, reasons map[string]string, prior *string) (*string, error) {
+	if len(reasons) == 0 {
+		return nil, nil
+	}
+	notes := map[string]string{}
+	if prior != nil && (json.Unmarshal([]byte(*prior), &notes) != nil || notes == nil) {
+		return nil, fmt.Errorf("cannot read prior ignore reasons")
+	}
+	for id, note := range reasons {
+		if !slices.Contains(ignored, id) {
+			return nil, fmt.Errorf("ignore reason must name an explicitly ignored finding: %q", id)
+		}
+		note = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return ' '
+			}
+			return r
+		}, note)
+		note = intent.RedactSecrets(intent.StripAdversarial(strings.Join(strings.Fields(note), " ")))
+		if note == "" || len(note) > 512 {
+			return nil, fmt.Errorf("ignore reason must be 1-512 bytes")
+		}
+		notes[id] = note
+	}
+	raw, _ := json.Marshal(notes)
+	if len(raw) > 4096 {
+		return nil, fmt.Errorf("ignore reasons exceed 4096 bytes")
+	}
+	value := string(raw)
+	return &value, nil
+}
 
 // RespondDispositions is what a gate response actually recorded, reported back
 // to the caller so a driver sees an inverted or surprising decision
@@ -240,6 +275,39 @@ func ChosenFindingKeys(round *db.StepRound) map[string]bool {
 		keys[FindingDecisionKey(item)] = true
 	}
 	return keys
+}
+
+func DeclinedReviewFindingKeys(rounds []*db.StepRound) map[string]bool {
+	declined := make(map[string]bool)
+	chosen := make(map[string]bool)
+	for _, round := range rounds {
+		if round.SelectedFindingIDs == nil {
+			continue
+		}
+		var selected []string
+		if json.Unmarshal([]byte(*round.SelectedFindingIDs), &selected) != nil || selected == nil {
+			continue
+		}
+		for _, item := range selectedFindingIdentities([]*db.StepRound{round}) {
+			key := FindingDecisionKey(item)
+			chosen[key] = true
+			delete(declined, key)
+		}
+		if !humanDecidedRound(round) || round.FindingsJSON == nil {
+			continue
+		}
+		findings, err := types.ParseFindingsJSON(*round.FindingsJSON)
+		if err != nil {
+			continue
+		}
+		for _, item := range findings.Items {
+			key := FindingDecisionKey(item)
+			if item.ID != "" && !slices.Contains(selected, item.ID) && !chosen[key] {
+				declined[key] = true
+			}
+		}
+	}
+	return declined
 }
 
 func earlierUserDecisionIDs(rounds []*db.StepRound, gate string) map[string]bool {

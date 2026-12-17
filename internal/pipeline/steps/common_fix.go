@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path"
 	"strings"
 	"unicode/utf8"
 
@@ -26,6 +25,7 @@ type fixExecutionOptions struct {
 	ErrorPrefix             string
 	FallbackSummary         string
 	AfterAgentRun           func(*agent.Result) error
+	RedactOutputText        func(string) string
 	// RunAgent overrides the agent-call seam while leaving preparation and
 	// post-agent commit work on the step context. Review uses it to apply a
 	// fresh review_agent_timeout stall budget at the instant each fixer starts.
@@ -171,46 +171,18 @@ func hasBlockingFindings(items []Finding) bool {
 	return false
 }
 
-// reviewedPathsCoverReviewable reports whether reviewedPaths (a review turn's
-// self-reported coverage) exactly covers reviewablePaths. Comparison is by
-// cleaned path so "./x" and "x" match.
-func reviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool {
-	allowed := make(map[string]bool, len(reviewablePaths))
-	for _, candidate := range reviewablePaths {
-		normalized := normalizeReviewedPath(candidate)
-		if normalized == "" {
-			return false
-		}
-		allowed[normalized] = true
-	}
-	covered := make(map[string]bool, len(reviewedPaths))
-	for _, reviewed := range reviewedPaths {
-		normalized := normalizeReviewedPath(reviewed)
-		if normalized == "" || !allowed[normalized] {
-			return false
-		}
-		covered[normalized] = true
-	}
-	for candidate := range allowed {
-		if !covered[candidate] {
-			return false
-		}
-	}
-	return true
-}
-
 // uncoveredReviewablePaths returns the reviewable paths that no reviewed_paths
 // entry covers, in reviewable order. Out-of-scope entries cannot cover
 // anything, so they are ignored here; the strict
-// reviewedPathsCoverReviewable check still fails the round for them.
-func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string) []string {
+// coverage check still fails the round for them.
+func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string, exact bool) []string {
 	covered := make(map[string]bool, len(reviewedPaths))
 	for _, reviewed := range reviewedPaths {
-		covered[normalizeReviewedPath(reviewed)] = true
+		covered[pipeline.ReviewPathKey(reviewed, exact)] = true
 	}
 	var missing []string
 	for _, candidate := range reviewablePaths {
-		if !covered[normalizeReviewedPath(candidate)] {
+		if !covered[pipeline.ReviewPathKey(candidate, exact)] {
 			missing = append(missing, candidate)
 		}
 	}
@@ -219,11 +191,11 @@ func uncoveredReviewablePaths(reviewedPaths, reviewablePaths []string) []string 
 
 // hasInvalidReviewedPath reports whether a coverage record contains an entry
 // that does not normalize to a path at all (empty, whitespace, or "."). Such
-// an entry is invalid coverage evidence: reviewedPathsCoverReviewable fails on
+// an entry is invalid coverage evidence: the coverage check fails on
 // it, so the round can only park, and no further review can cure it.
-func hasInvalidReviewedPath(reviewedPaths []string) bool {
+func hasInvalidReviewedPath(reviewedPaths []string, exact bool) bool {
 	for _, reviewed := range reviewedPaths {
-		if normalizeReviewedPath(reviewed) == "" {
+		if pipeline.ReviewPathKey(reviewed, exact) == "" {
 			return true
 		}
 	}
@@ -238,14 +210,14 @@ func hasInvalidReviewedPath(reviewedPaths []string) bool {
 // An entry that does not normalize to a path is kept, not folded away: it is
 // invalid coverage evidence, and dropping it would let the completion turn
 // launder the invalidity out of the union and certify a record that never had
-// positive coverage. Keeping one such entry makes reviewedPathsCoverReviewable
+// positive coverage. Keeping one such entry makes the coverage check
 // keep failing on the union, so the round parks with it named.
-func mergeReviewedPaths(first, second []string) []string {
+func mergeReviewedPaths(first, second []string, exact bool) []string {
 	seen := make(map[string]bool, len(first)+len(second))
 	var merged []string
 	invalidKept := false
 	for _, path := range append(append([]string(nil), first...), second...) {
-		key := normalizeReviewedPath(path)
+		key := pipeline.ReviewPathKey(path, exact)
 		if key == "" {
 			if invalidKept {
 				continue
@@ -266,18 +238,18 @@ func mergeReviewedPaths(first, second []string) []string {
 // certifying the head: the reviewable files its reviewed_paths did not cover
 // (or the whole set when the field was omitted), and any path it claimed that
 // is not a reviewable changed file.
-func uncoveredReviewMessage(reviewedPaths, reviewablePaths []string) string {
+func uncoveredReviewMessage(reviewedPaths, reviewablePaths []string, exact bool) string {
 	if reviewedPaths == nil {
 		return fmt.Sprintf("review reported no reviewed_paths; parking for approval with %d reviewable file(s) unverified: %s", len(reviewablePaths), strings.Join(reviewablePaths, ", "))
 	}
 	allowed := make(map[string]bool, len(reviewablePaths))
 	for _, candidate := range reviewablePaths {
-		allowed[normalizeReviewedPath(candidate)] = true
+		allowed[pipeline.ReviewPathKey(candidate, exact)] = true
 	}
 	covered := make(map[string]bool, len(reviewedPaths))
 	var outOfScope []string
 	for _, reviewed := range reviewedPaths {
-		normalized := normalizeReviewedPath(reviewed)
+		normalized := pipeline.ReviewPathKey(reviewed, exact)
 		if normalized == "" {
 			outOfScope = append(outOfScope, `""`)
 			continue
@@ -290,7 +262,7 @@ func uncoveredReviewMessage(reviewedPaths, reviewablePaths []string) string {
 	}
 	var missing []string
 	for _, candidate := range reviewablePaths {
-		if !covered[normalizeReviewedPath(candidate)] {
+		if !covered[pipeline.ReviewPathKey(candidate, exact)] {
 			missing = append(missing, candidate)
 		}
 	}
@@ -302,18 +274,6 @@ func uncoveredReviewMessage(reviewedPaths, reviewablePaths []string) string {
 		msg += fmt.Sprintf("; %d reviewed_paths entry(ies) outside the reviewable set: %s", len(outOfScope), strings.Join(outOfScope, ", "))
 	}
 	return msg
-}
-
-func normalizeReviewedPath(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	cleaned := path.Clean(value)
-	if cleaned == "." {
-		return ""
-	}
-	return cleaned
 }
 
 // assertPipelineHeadContinuity fails closed when the worktree HEAD is no longer
@@ -665,6 +625,9 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 		}
 		sctx.Log(fmt.Sprintf("warning: could not parse fix summary: %v", err))
 	}
+	if opts.RedactOutputText != nil && opts.RedactOutputText(summary) != summary {
+		summary = ""
+	}
 	committed, err := commitAgentFixesWithResult(sctx, stepName, summary, opts.FallbackSummary, result)
 	if err != nil {
 		return "", err
@@ -674,7 +637,11 @@ func executeFixMode(sctx *pipeline.StepContext, stepName types.StepName, opts fi
 		if err != nil {
 			return "", fmt.Errorf("resolve head after %s fix: %w", stepName, err)
 		}
-		logBlockedVerification(sctx, blockedVerification(result), committed || headAfterAgent != headBeforeAgent)
+		blocked := blockedVerification(result)
+		if opts.RedactOutputText != nil {
+			blocked = opts.RedactOutputText(blocked)
+		}
+		logBlockedVerification(sctx, blocked, committed || headAfterAgent != headBeforeAgent)
 	}
 	return fixResultSummary(committed), nil
 }

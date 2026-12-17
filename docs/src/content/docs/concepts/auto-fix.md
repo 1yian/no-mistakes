@@ -81,6 +81,8 @@ When `commands.lint` is empty, the combined housekeeping pass routes documentati
 
 Documentation findings use the same approval UI, but the `document` step treats any finding as an unresolved documentation gap or judgment call that should pause for approval.
 
+[Delta-first Review](/no-mistakes/reference/pipeline-steps/#review) has separate rules for follow-up findings.
+
 ## User-triggered fixes
 
 When the pipeline pauses for approval, you can manually trigger a fix from the TUI or AXI interface:

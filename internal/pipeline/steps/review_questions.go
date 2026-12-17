@@ -96,13 +96,17 @@ func reviewConversationReadDir(sctx *pipeline.StepContext) string {
 // had asked nothing. Absence is not failure - an off conversation, a missing
 // directory and a missing file are all ordinary empty conversations, which
 // reviewqa.Load already distinguishes.
-func loadReviewConversation(sctx *pipeline.StepContext, dir string) (reviewqa.Conversation, error) {
+func loadReviewConversation(sctx *pipeline.StepContext, dir string, redact func(string) string) (reviewqa.Conversation, error) {
 	if dir == "" {
 		return reviewqa.Conversation{}, nil
 	}
 	conv, err := reviewqa.Load(dir)
 	if err != nil {
 		return reviewqa.Conversation{}, fmt.Errorf("read the review conversation: %w", err)
+	}
+	conv, err = sanitizeReviewConversation(conv, redact)
+	if err != nil {
+		return reviewqa.Conversation{}, err
 	}
 	if sctx != nil && sctx.Log != nil {
 		for _, note := range conv.Notes {

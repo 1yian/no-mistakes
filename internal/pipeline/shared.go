@@ -31,7 +31,7 @@ type HousekeepingLintResult struct {
 // falls back to doing its own work.
 type RunShared struct {
 	mu               sync.Mutex
-	prepared         bool
+	prepared         string
 	housekeepingLint *HousekeepingLintResult
 	publishedPush    *PublishedPush
 }
@@ -60,19 +60,19 @@ func (s *RunShared) PublishedPush() (PublishedPush, bool) {
 // EnsurePrepared runs prepare once successfully for this executor lifetime.
 // A failed attempt is not cached, so a caller may retry after the underlying
 // problem is corrected.
-func (s *RunShared) EnsurePrepared(prepare func() error) error {
+func (s *RunShared) EnsurePrepared(key string, prepare func() error) error {
 	if s == nil {
 		return prepare()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.prepared {
+	if s.prepared == key && key != "" {
 		return nil
 	}
 	if err := prepare(); err != nil {
 		return err
 	}
-	s.prepared = true
+	s.prepared = key
 	return nil
 }
 

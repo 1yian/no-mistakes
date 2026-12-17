@@ -32,6 +32,7 @@ import (
 // replay's evaluation is persisted. Both run synchronously on the replay
 // goroutine and may be nil.
 type ReplayOptions struct {
+	Rereview  string
 	Set       string
 	Candidate Candidate
 	Repeats   int
@@ -41,6 +42,7 @@ type ReplayOptions struct {
 
 // Session records the immutable local plan used for one replay batch.
 type Session struct {
+	Rereview  string    `json:"rereview,omitempty"`
 	ID        string    `json:"id"`
 	StartedAt time.Time `json:"started_at"`
 	Set       string    `json:"set"`
@@ -66,6 +68,11 @@ func Replay(ctx context.Context, store *Store, opts ReplayOptions) (Session, []E
 	}
 	if opts.Repeats <= 0 {
 		return Session{}, nil, fmt.Errorf("repeats must be at least 1")
+	}
+	switch opts.Rereview {
+	case "", "full", config.DeltaErrorOnly:
+	default:
+		return Session{}, nil, fmt.Errorf("rereview must be full or %s", config.DeltaErrorOnly)
 	}
 	if err := opts.Candidate.Validate(); err != nil {
 		return Session{}, nil, err
@@ -124,6 +131,10 @@ func (s *Store) prepareReplay(ctx context.Context, opts ReplayOptions) ([]Case, 
 		return nil, Session{}, fmt.Errorf("case set %q is empty", opts.Set)
 	}
 	session := Session{ID: newSessionID(), StartedAt: time.Now().UTC(), Set: opts.Set, Candidate: opts.Candidate.String(), Repeats: opts.Repeats}
+	if opts.Rereview != "" {
+		session.Rereview = opts.Rereview
+		session.Candidate += ",rereview=" + opts.Rereview
+	}
 	for _, c := range cases {
 		session.CaseIDs = append(session.CaseIDs, c.ID)
 	}
@@ -193,7 +204,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		ID:        newSessionID(),
 		SessionID: session.ID,
 		CaseID:    c.ID,
-		Candidate: candidate.String(),
+		Candidate: session.Candidate,
 		Cohort:    session.Cohort,
 		Repeat:    repeat,
 		StartedAt: started.Unix(),
@@ -252,6 +263,13 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		evaluation.CompletedAt = time.Now().Unix()
 		return evaluation
 	}
+	cfg.TrustedConfigSHA = c.TrustedConfigSHA
+	switch session.Rereview {
+	case "full":
+		cfg.Review.Rereview = ""
+	case config.DeltaErrorOnly:
+		cfg.Review.Rereview = config.DeltaErrorOnly
+	}
 	cfg.Agent = candidate.Agent
 	cfg.Agents = []types.AgentName{candidate.Agent}
 
@@ -285,7 +303,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 	if startingHeadSHA == "" {
 		startingHeadSHA = c.ReviewedHeadSHA
 	}
-	replayRun := &db.Run{ID: "eval-" + evaluation.ID, Branch: c.Branch, HeadSHA: c.ReviewedHeadSHA, BaseSHA: c.BaseSHA}
+	replayRun := &db.Run{ID: c.SourceRunID, Branch: c.Branch, HeadSHA: c.ReviewedHeadSHA, BaseSHA: c.BaseSHA}
 	if c.Intent != "" {
 		intent := c.Intent
 		replayRun.Intent = &intent
@@ -312,6 +330,7 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		Fixing:                fixing,
 		SkipFixExecution:      fixing,
 		EvalReplay:            true,
+		ReviewPolicy:          cfg.Review.ReviewFixPolicy,
 		ReviewStartingHeadSHA: startingHeadSHA,
 		PreviousFindings:      previousFindings,
 		// Keep NM_HOME on the nested sandbox so replay cannot see or mutate
@@ -360,8 +379,14 @@ func replayOne(ctx context.Context, store *Store, c Case, session Session, candi
 		return evaluation
 	}
 	evaluation.Status = "completed"
+	evaluation.ReviewRoute = "full"
+	if outcome.DeltaReview {
+		evaluation.ReviewRoute = "delta"
+	} else if fixing && cfg.Review.Rereview == config.DeltaErrorOnly {
+		evaluation.ReviewRoute = "full_fallback"
+	}
 	evaluation.FindingsJSON = outcome.Findings
-	evaluation.FindingCount = findingCount(outcome.Findings)
+	evaluation.FindingCount = len(reportedFindings(outcome.Findings))
 	score := ScoreCandidate(c.Labels, outcome.Findings)
 	evaluation.TruePositive = score.TruePositive
 	evaluation.TruePositiveExact = score.TruePositiveExact
@@ -403,12 +428,24 @@ func replayRoundContext(p *paths.Paths, c Case, workDir string) (*db.DB, string,
 		return fail(fmt.Errorf("create isolated replay step: %w", err))
 	}
 	var previousFindings string
+	current, _ := types.ParseFindingsJSON(stringValue(selected.FindingsJSON))
+	source := current.ReviewCoverageScope
 	for _, round := range rounds {
 		if round.StepName != "" && round.StepName != string(types.StepReview) {
 			continue
 		}
 		if round.Round >= selected.Round {
 			continue
+		}
+		prior, _ := types.ParseFindingsJSON(stringValue(round.FindingsJSON))
+		if scope := prior.ReviewCoverageScope; source != nil && scope != nil && source.RunID == c.SourceRunID && scope.RunID == source.RunID && scope.StepResultID != "" && scope.StepResultID == source.StepResultID && source.HeadSHA == c.ReviewedHeadSHA && source.BaseSHA == c.BaseSHA && source.RunBaseSHA == scope.RunBaseSHA {
+			scope.StepResultID = step.ID
+			scope.RunBaseSHA = c.BaseSHA
+			raw, err := types.MarshalFindingsJSON(prior)
+			if err != nil {
+				return fail(err)
+			}
+			round.FindingsJSON = &raw
 		}
 		inserted, err := database.InsertReviewStepRound(step.ID, round.Round, round.Trigger, round.FindingsJSON, round.FixSummary, stringValue(round.ReviewedHeadSHA), round.DurationMS)
 		if err != nil {
@@ -421,7 +458,7 @@ func replayRoundContext(p *paths.Paths, c Case, workDir string) (*db.DB, string,
 		}
 		if round.SelectedFindingIDs != nil {
 			source := stringValue(round.SelectionSource)
-			if err := database.SetStepRoundSelection(inserted.ID, round.SelectedFindingIDs, source); err != nil {
+			if err := database.SetRoundDecision(inserted.ID, round.SelectedFindingIDs, source, round.UserFindingsJSON, types.ResponseOriginUnknown, nil); err != nil {
 				return fail(fmt.Errorf("restore captured gate decision: %w", err))
 			}
 		}
@@ -558,14 +595,6 @@ func (a *observedAgent) observeUsage(result *agent.Result) {
 	}
 	a.usage.Add(result.Usage)
 	a.freshInputTokens += agent.FreshInputTokens(result.Usage.InputTokens, result.Usage.CacheReadTokens+result.Usage.CacheCreationTokens)
-}
-
-func findingCount(raw string) int {
-	findings, err := types.ParseFindingsJSON(raw)
-	if err != nil {
-		return 0
-	}
-	return len(findings.Items)
 }
 
 func (s *Store) persistEvaluation(c Case, evaluation Evaluation) error {

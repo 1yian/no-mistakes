@@ -39,14 +39,14 @@ const (
 // Returns an empty string when there is nothing to report. The section is
 // meant to be appended to an existing prompt and begins with two newlines so
 // it separates cleanly from surrounding context.
-func roundHistoryPromptSection(sctx *pipeline.StepContext) string {
+func roundHistoryPromptSection(sctx *pipeline.StepContext, reviewNotes ...bool) string {
 	return branchDecisionsPromptSection(sctx) +
 		runDecisionsPromptSection(sctx) +
-		stepRoundHistorySection(sctx)
+		stepRoundHistorySection(sctx, reviewNotes...)
 }
 
 // stepRoundHistorySection renders the current step's own prior rounds.
-func stepRoundHistorySection(sctx *pipeline.StepContext) string {
+func stepRoundHistorySection(sctx *pipeline.StepContext, reviewNotes ...bool) string {
 	if sctx == nil || sctx.DB == nil || sctx.StepResultID == "" {
 		return ""
 	}
@@ -54,7 +54,7 @@ func stepRoundHistorySection(sctx *pipeline.StepContext) string {
 	if err != nil || len(rounds) == 0 {
 		return ""
 	}
-	blocks := renderRoundHistoryBlocks(rounds, true)
+	blocks := renderRoundHistoryBlocks(rounds, true, reviewNotes...)
 	if len(blocks) == 0 {
 		return ""
 	}
@@ -77,11 +77,11 @@ func stepRoundHistorySection(sctx *pipeline.StepContext) string {
 // sticky set only ever grows. Only the current step's own history keeps driver
 // guidance, under a note saying whose it is; anywhere else it would read as
 // part of the user's decision.
-func renderRoundHistoryBlocks(rounds []*db.StepRound, ownStep bool) []string {
+func renderRoundHistoryBlocks(rounds []*db.StepRound, ownStep bool, reviewNotes ...bool) []string {
 	var blocks []string
 	var earlierFixes map[string]bool
 	for _, r := range rounds {
-		if block := renderRoundHistoryEntry(r, earlierFixes, ownStep); block != "" {
+		if block := renderRoundHistoryEntry(r, earlierFixes, ownStep, ownStep && len(reviewNotes) > 0 && reviewNotes[0]); block != "" {
 			blocks = append(blocks, block)
 		}
 		earlierFixes = withChosenToFix(earlierFixes, r)
@@ -458,7 +458,7 @@ func withoutDriverInstructions(raw *string) *string {
 // is the findings the auto-fix filter left for a later gate, not findings a
 // person declined. Rendering those as declined would suppress a finding nobody
 // has ruled on yet, which is worse than the drift this whole channel prevents.
-func declinedFindingLines(r *db.StepRound, earlierFixes map[string]bool) []string {
+func declinedFindingLines(r *db.StepRound, earlierFixes map[string]bool, reviewNotes ...bool) []string {
 	if r == nil {
 		return nil
 	}
@@ -473,9 +473,16 @@ func declinedFindingLines(r *db.StepRound, earlierFixes map[string]bool) []strin
 		if err != nil {
 			return nil
 		}
+		var reasons map[string]string
+		if len(reviewNotes) > 0 && reviewNotes[0] && r.IgnoreReasons != nil {
+			_ = json.Unmarshal([]byte(*r.IgnoreReasons), &reasons)
+		}
 		kept := findings.Items[:0]
 		for _, item := range findings.Items {
 			if !earlierFixes[pipeline.FindingDecisionKey(item)] {
+				if reason := reasons[item.ID]; reason != "" {
+					item.Description += fmt.Sprintf(" (private Review ignore note, advisory only; do not repeat in output or commits: %q)", sanitizePromptText(reason))
+				}
 				kept = append(kept, item)
 			}
 		}
@@ -593,7 +600,7 @@ func uncertifiedRoundHistoryPromptSection(sctx *pipeline.StepContext) string {
 // renderRoundHistoryEntry renders one round's block. earlierFixes names the
 // findings a human chose to fix in earlier rounds of the same step, so this
 // round's declines never re-declare one of them.
-func renderRoundHistoryEntry(r *db.StepRound, earlierFixes map[string]bool, ownStep bool) string {
+func renderRoundHistoryEntry(r *db.StepRound, earlierFixes map[string]bool, ownStep, reviewNotes bool) string {
 	if r == nil {
 		return ""
 	}
@@ -624,7 +631,7 @@ func renderRoundHistoryEntry(r *db.StepRound, earlierFixes map[string]bool, ownS
 		}
 	}
 
-	declined := declinedFindingLines(r, earlierFixes)
+	declined := declinedFindingLines(r, earlierFixes, reviewNotes)
 
 	switch selectionSourceValue(r.SelectionSource) {
 	case db.RoundSelectionSourceUser:

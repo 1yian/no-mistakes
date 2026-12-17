@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -24,17 +25,19 @@ const (
 // reorder, or replace a core step, and a failing gate parks for an operator
 // decision instead of weakening the core result.
 type Gate struct {
-	Name    string         `yaml:"name" json:"name"`
-	After   types.StepName `yaml:"after" json:"after"`
-	Command string         `yaml:"command" json:"command,omitempty"`
+	RequireSuccess bool           `yaml:"require_success,omitempty" json:"require_success,omitempty"`
+	Name           string         `yaml:"name" json:"name"`
+	After          types.StepName `yaml:"after" json:"after"`
+	Command        string         `yaml:"command" json:"command,omitempty"`
 }
 
 func (g *Gate) UnmarshalYAML(value *yaml.Node) error {
 	var decoded struct {
-		Name         string         `yaml:"name"`
-		After        types.StepName `yaml:"after"`
-		Command      string         `yaml:"command"`
-		Instructions yaml.Node      `yaml:"instructions"`
+		RequireSuccess bool           `yaml:"require_success"`
+		Name           string         `yaml:"name"`
+		After          types.StepName `yaml:"after"`
+		Command        string         `yaml:"command"`
+		Instructions   yaml.Node      `yaml:"instructions"`
 	}
 	if err := value.Decode(&decoded); err != nil {
 		return err
@@ -42,7 +45,7 @@ func (g *Gate) UnmarshalYAML(value *yaml.Node) error {
 	if !decoded.Instructions.IsZero() {
 		return fmt.Errorf("instructions: agent gates are not supported; use command")
 	}
-	*g = Gate{Name: decoded.Name, After: decoded.After, Command: decoded.Command}
+	*g = Gate{RequireSuccess: decoded.RequireSuccess, Name: decoded.Name, After: decoded.After, Command: decoded.Command}
 	return nil
 }
 
@@ -59,6 +62,29 @@ func (g *Gate) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("instructions: agent gates are not supported; use command")
 	}
 	*g = Gate(decoded.gatePlain)
+	return nil
+}
+
+func (g Gate) ProofForHead(head string) string {
+	raw, _ := json.Marshal(g)
+	return fmt.Sprintf("%s:%x", head, sha256.Sum256(raw))
+}
+
+func lastLintGate(gates []Gate) int {
+	for i := len(gates) - 1; i >= 0; i-- {
+		if gates[i].After == types.StepLint {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *Config) RequiredGate() *Gate {
+	if c != nil {
+		if i := lastLintGate(c.Gates); i >= 0 && c.Gates[i].RequireSuccess {
+			return &c.Gates[i]
+		}
+	}
 	return nil
 }
 
@@ -100,6 +126,7 @@ func validateGates(gates []Gate) error {
 	if len(gates) > MaxGates {
 		return fmt.Errorf("gates has %d entries, at most %d are allowed", len(gates), MaxGates)
 	}
+	last := lastLintGate(gates)
 	seen := make(map[string]int, len(gates))
 	for i := range gates {
 		raw := gates[i].Name
@@ -123,6 +150,9 @@ func validateGates(gates []Gate) error {
 			return fmt.Errorf("gates[%d] (%q).after %q is not an anchorable core step; valid: %s", i, name, gate.After, gateAnchorText())
 		}
 
+		if gate.RequireSuccess && (i != last) {
+			return fmt.Errorf("gates[%d].require_success requires the last gate after lint", i)
+		}
 		if strings.TrimSpace(gate.Command) == "" {
 			return fmt.Errorf("gates[%d] (%q).command must not be empty", i, name)
 		}

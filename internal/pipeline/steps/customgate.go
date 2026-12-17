@@ -32,11 +32,74 @@ func (s *CustomGateStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutc
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
 	}
-	fixSummary, err := s.runFixTurn(sctx)
+	if !s.Gate.RequireSuccess {
+		fixSummary, err := s.runFixTurn(sctx)
+		if err != nil {
+			return nil, err
+		}
+		return s.executeCommand(sctx, fixSummary)
+	}
+	head := sctx.Run.HeadSHA
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, err
+	}
+	proof := s.Gate.ProofForHead(head)
+	done, err := sctx.DB.HasGateProof(sctx.Run.ID, s.Name(), proof, false)
 	if err != nil {
 		return nil, err
 	}
-	return s.executeCommand(sctx, fixSummary)
+	if done {
+		sctx.Log("required gate already passed at " + head)
+		return &pipeline.StepOutcome{}, nil
+	}
+	if err := ensurePrepared(sctx, s.Name()); err != nil {
+		return nil, err
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, err
+	}
+	result, err := s.executeCommand(sctx, "")
+	if err != nil {
+		return nil, err
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return nil, fmt.Errorf("required gate changed its inputs: %w", err)
+	}
+	if result.NeedsApproval || result.ExitCode != 0 || result.Skipped || hasBlockingFindingsJSONForGate(result.Findings) {
+		result.NeedsApproval = true
+		return result, nil
+	}
+	if err := sctx.DB.RecordGateProof(sctx.Run.ID, sctx.StepResultID, proof); err != nil {
+		return nil, err
+	}
+	sctx.Log("required gate passed at " + head)
+	return result, nil
+}
+
+func hasBlockingFindingsJSONForGate(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	f, err := types.ParseFindingsJSON(raw)
+	return err != nil || types.HasAskUserFindings(f) || hasBlockingFindings(f.Items) || len(types.AutoFixableFindings(f).Items) > 0
+}
+
+func requireFinalGate(sctx *pipeline.StepContext, head string) error {
+	g := sctx.Config.RequiredGate()
+	if g == nil {
+		return nil
+	}
+	if err := cleanCheckHead(sctx, head); err != nil {
+		return err
+	}
+	ok, err := sctx.DB.HasGateProof(sctx.Run.ID, g.StepName(), g.ProofForHead(head), true)
+	if err != nil {
+		return fmt.Errorf("check required gate: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("refusing publication: required gate %q has not passed at %s", g.Name, head)
+	}
+	return nil
 }
 
 // runFixTurn repairs the worktree when the gate's park was answered with `fix`,

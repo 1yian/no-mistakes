@@ -307,6 +307,7 @@ type WithdrawnFinding struct {
 // ReviewCoverageScope is pipeline-written provenance for retained coverage.
 // Agent output never supplies authority for this record.
 type ReviewCoverageScope struct {
+	ExactPaths       bool     `json:"exact_paths,omitempty"`
 	Version          int      `json:"version"`
 	RunID            string   `json:"run_id"`
 	StepResultID     string   `json:"step_result_id"`
@@ -325,8 +326,9 @@ type ReviewCoverageScope struct {
 // written before the contract existed, so an older recorded run still parses
 // and simply renders no scenario table.
 type Findings struct {
-	Items   []Finding `json:"findings"`
-	Summary string    `json:"summary"`
+	Disclosures []Finding `json:"disclosures,omitempty"`
+	Items       []Finding `json:"findings"`
+	Summary     string    `json:"summary"`
 	// ReviewedPaths is the review step's coverage record: the changed files the
 	// review turn actually examined and judged. It is the positive-verification
 	// signal that lets a finding the operator selected for a fix leave the
@@ -357,6 +359,7 @@ type Findings struct {
 }
 
 type findingsWire struct {
+	Disclosures         []Finding            `json:"disclosures,omitempty"`
 	Items               []Finding            `json:"findings"`
 	Legacy              []Finding            `json:"items"`
 	Summary             string               `json:"summary"`
@@ -388,6 +391,7 @@ func ParseFindingsJSON(raw string) (Findings, error) {
 	}
 	return Findings{
 		Items:               items,
+		Disclosures:         wire.Disclosures,
 		Summary:             wire.Summary,
 		ReviewedPaths:       wire.ReviewedPaths,
 		ReviewCoverageScope: wire.ReviewCoverageScope,

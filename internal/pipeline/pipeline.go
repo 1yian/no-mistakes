@@ -30,20 +30,22 @@ var ErrParkedAtShutdown = errors.New("run left parked at an approval gate by dae
 
 // StepContext provides shared resources to pipeline steps during execution.
 type StepContext struct {
-	Ctx              context.Context
-	Run              *db.Run
-	Repo             *db.Repo
-	WorkDir          string
-	GateDir          string
-	Agent            agent.Agent
-	Config           *config.Config
-	ForgeContext     *forgecontext.Context
-	DB               *db.DB
-	Log              func(string) // discrete log line (newline-terminated, user-visible + file)
-	LogChunk         func(string) // raw streaming chunk (user-visible + file)
-	LogFile          func(string) // file-only log callback (not shown to user)
-	Fixing           bool         // true when re-executing after a "fix" action
-	SkipFixExecution bool         // replay an already-completed fix round's review turn only
+	ReviewPolicy       config.ReviewFixPolicy
+	ReviewFollowingFix bool
+	Ctx                context.Context
+	Run                *db.Run
+	Repo               *db.Repo
+	WorkDir            string
+	GateDir            string
+	Agent              agent.Agent
+	Config             *config.Config
+	ForgeContext       *forgecontext.Context
+	DB                 *db.DB
+	Log                func(string) // discrete log line (newline-terminated, user-visible + file)
+	LogChunk           func(string) // raw streaming chunk (user-visible + file)
+	LogFile            func(string) // file-only log callback (not shown to user)
+	Fixing             bool         // true when re-executing after a "fix" action
+	SkipFixExecution   bool         // replay an already-completed fix round's review turn only
 	// EvalReplay marks a review driven directly by `eval replay` rather than by
 	// the executor. Replay scores the review's findings against captured gold
 	// and never consumes the reviewed_paths certification, so ReviewStep skips
@@ -193,6 +195,7 @@ func (sctx *StepContext) RunAgentSession(role SessionRole, opts agent.RunOpts) (
 
 // StepOutcome is the result of executing a pipeline step.
 type StepOutcome struct {
+	DeltaReview   bool
 	CIReadyNoCI   *bool
 	NeedsApproval bool // whether the step pauses for user action
 	AutoFixable   bool
@@ -203,7 +206,8 @@ type StepOutcome struct {
 	ReviewedPaths []string
 	// ReviewablePaths is the trusted changed-file set this review round can
 	// certify. It is computed from the diff, not supplied by the agent.
-	ReviewablePaths []string
+	ReviewablePaths       []string
+	ReviewOriginalReports []types.Finding
 	// WithdrawnFindings is an answer round's explicit retraction list: the
 	// carried findings the turn says no longer hold, each with the reason it
 	// gave. It is the ONLY way a carried finding leaves the outstanding set on

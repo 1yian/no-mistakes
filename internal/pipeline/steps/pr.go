@@ -125,6 +125,9 @@ func (s *PRStep) Execute(sctx *pipeline.StepContext) (*pipeline.StepOutcome, err
 	s = &step
 	sctx.PublicIntentBrief = ""
 	s.headProofUnavailable = ""
+	if err := requireFinalGate(sctx, sctx.Run.HeadSHA); err != nil {
+		return nil, err
+	}
 	if err := assertPipelineHeadContinuity(sctx, s.Name()); err != nil {
 		return nil, err
 	}

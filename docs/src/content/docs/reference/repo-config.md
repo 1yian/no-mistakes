@@ -26,7 +26,7 @@ After refusal, run `no-mistakes axi sync --recover` from the registered working 
 :::caution[Security: gate-control fields are read from the default branch]
 `commands.*` and `gates[].command` execute arbitrary shell on the daemon host via `sh -c` / `cmd.exe /c`, and `agent` selects which process launches there (including ordered fallback lists, ACP aliases such as `cursor` and `devin`, and `acp:` targets) with the maintainer's credentials.
 To prevent a supply-chain attack where a contributor lands a hostile value on a gated branch, the daemon always reads **`commands` and `agent` from your default branch**, never from the pushed SHA, and reads them at the exact commit a fresh fetch resolved. The trusted default branch belongs to the run's [integration remote](/no-mistakes/reference/cli/#other-run-options), which defaults to `origin`. A stale cached ref cannot serve a value the live default branch removed.
-The daemon also reads `document.instructions`, `review.conversation`, `review.path_instructions`, `review.agent_timeout`, `review.max_fix_rounds`, `review.prepare`, `gates`, `auto_fix.gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `ci.revalidate_repairs`, `ci.required_reviews`, `ci.review_bot_comments`, `ci.rebase_behind`, `ci.carry_review_on_replay`, `ci.rebase_repair`, `ci.release_after_checks_pass`, `ci.instructions`, `ci.remote_only_verification`, `rebase.strategy`, `test.prepare`, `test.base_attribution`, `test.instructions`, `test.instructions_file`, `test.path_instructions`, `test.allow_approve_over_failure`, `test.evidence.branch`, `intent.check`, `pr.template`, `pr.publish_intent`, `pr.intent`, and `pr.appendix` only from that trusted copy.
+The daemon also reads `document.instructions`, `review.conversation`, `review.path_instructions`, `review.agent_timeout`, `review.max_fix_rounds`, `review.rereview`, `review.fix_check`, `review.prepare`, `gates`, `auto_fix.gates`, `protected_paths`, `disable_project_settings`, `no_ci`, `ci.rerun_transient`, `ci.revalidate_repairs`, `ci.required_reviews`, `ci.review_bot_comments`, `ci.rebase_behind`, `ci.carry_review_on_replay`, `ci.rebase_repair`, `ci.release_after_checks_pass`, `ci.instructions`, `ci.remote_only_verification`, `rebase.strategy`, `test.prepare`, `test.base_attribution`, `test.instructions`, `test.instructions_file`, `test.path_instructions`, `test.allow_approve_over_failure`, `test.evidence.branch`, `intent.check`, `pr.template`, `pr.publish_intent`, `pr.intent`, and `pr.appendix` only from that trusted copy.
 `pr.base_branch` is trusted-default-branch-only as well, but unlike those fields it follows the same `allow_repo_commands: true` opt-in exception as `commands`/`agent` (see [`pr.base_branch`](#prbase_branch) below).
 If the default branch cannot be fetched and resolved to a readable commit, or its present `.no-mistakes.yaml` cannot be read and parsed, the run aborts before launching an agent. The pre-admission `intent.check` fetch is the exception: if that fetch fails, intent checks are unavailable/off for that launch, a warning is logged, and the same failed result is reused by trusted-config loading without retrying.
 A readable default-branch tree with no `.no-mistakes.yaml` is valid and uses defaults.
@@ -428,10 +428,11 @@ Optional dependency-preparation command for isolated run worktrees. Run via the 
 | Type | `string` |
 | Default | Empty (no preparation command) |
 
-When set, no-mistakes runs this command before the first configured Test, Lint, or Format command that the pipeline reaches, including machine-local additional Test or Lint checks.
-By default, it is a lazy command hook rather than an additional pipeline step: when no configured command needs it and both [`test.prepare`](#testprepare) and [`review.prepare`](#reviewprepare) are false, `commands.prepare` alone does nothing.
+When set, no-mistakes invokes this hook before configured Test, Lint, and Format commands, including machine-local additional Test or Lint checks. It is a lazy hook, not an additional pipeline step.
 Trusted `test.prepare: true` instead triggers it eagerly before agent-only Test while leaving `commands.test` unset, and trusted `review.prepare: true` triggers it before the first Review fix turn.
-A successful result is shared by all later configured commands in that isolated worktree, including after daemon recovery.
+A configured [Review fix check](#reviewfix_check) and a [required final gate](#gates) also trigger preparation. Except for the Bun opt-in below, successful preparation is reused in the same worktree, including after daemon recovery, while the preparation command stays the same.
+
+For a single-package Bun repository that does not need install scripts, set `commands.prepare` to exactly `bun install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts` in the trusted default-branch configuration to opt into a private Bun package cache. With `allow_repo_commands: true`, the effective command must also match exactly. Each worktree gets its own copied dependencies. The cache key includes the repository, platform, Bun version and tracked dependency inputs. Each preparation forces Bun to reinstall from the frozen lockfile, including before the focused check and required final gate. This restores files missing from `node_modules` while reusing cached packages when available. Sharing requires clean dependency inputs identical to the pinned trusted commit, including a tracked text `bun.lock`. Ineligible inputs, such as local dependency sources, changed inputs, or a binary lockfile, use a temporary isolated cache instead. An install failure is reported without retrying or evicting existing caches. Keep `node_modules` ignored and use a different prepare command for workspaces or repositories that need lifecycle scripts.
 The dependent step log records the preparation command, output, and elapsed preparation time.
 A non-zero exit or launch failure fails that step before its command runs.
 
@@ -479,6 +480,8 @@ Formatter command run before the push step commits agent fixes.
 | Type | `string` |
 | Default | Empty (no separate push-step formatter) |
 
+When using a [required final gate](#gates), make formatting changes before that gate, not at Push.
+
 This does not prevent empty `commands.lint` from detecting and running formatters during the combined housekeeping pass, or during the lint step when that pass cannot provide a result.
 
 ### document.instructions
@@ -523,7 +526,7 @@ The trade-off is latency against precision. A question costs the run a park - te
 
 ### review.max_fix_rounds
 
-An opt-in limit on **total Review fix rounds per run**, counting automatic fixes and explicit `axi respond --action fix` requests together. The initial review does not spend a fix round; each allowed fix includes its full rereview. Schema retries, review-question answers, and coverage-only continuations do not spend another fix round.
+An opt-in limit on **total Review fix rounds per run**, counting automatic fixes and explicit `axi respond --action fix` requests together. The initial review does not spend a fix round; each allowed fix includes verification in that round. Schema retries, review-question answers, and coverage-only continuations do not spend another fix round.
 
 | | |
 |---|---|
@@ -538,11 +541,34 @@ review:
 
 `auto_fix.review` still limits automatic fixes independently. For example, `auto_fix.review: 1` and `review.max_fix_rounds: 2` allow one automatic fix and one further explicitly requested fix. With `auto_fix.review: 0`, both allowed fixes must be requested explicitly.
 
-When the final allowed rereview leaves findings, Review **parks** with every remaining finding and a `review-fix-rounds-exhausted` notice showing the used/maximum fix rounds. Further fix requests return `fix_rounds_exhausted` without releasing the gate or recording a selection. `axi --yes` and TUI yolo leave this gate for an explicit decision. Inspect the findings, then explicitly approve, skip, or abort; when the same gate also holds a [protected-path refusal](#protected_paths), approve is rejected too, so only skip or abort remain. The limit never approves, lowers severity, drops findings, or starts another fix by itself. A clean, fully covered final rereview still passes normally, and a clean one that parks only for missing coverage carries no notice, so `complete-coverage` can still continue it.
+When the final allowed round leaves findings in the outstanding set, Review **parks** with those findings and a `review-fix-rounds-exhausted` notice showing the used/maximum fix rounds. Further fix requests return `fix_rounds_exhausted` without releasing the gate or recording a selection. `axi --yes` and TUI yolo leave this gate for an explicit decision. Inspect the findings, then explicitly approve where allowed, skip, or abort; when the same gate also holds a [protected-path refusal](#protected_paths), approve is rejected too, so only skip or abort remain. The limit never approves, lowers severity, drops findings, or starts another fix by itself. A clean, fully covered final rereview still passes normally, and a clean one that parks only for missing coverage carries no notice, so `complete-coverage` can still continue it.
 
 The limit is pinned before Review starts and survives daemon recovery and validation restarts in that run. Editing config does not extend or reduce an active run's budget. A new run gets a fresh budget; a run already in Review before this feature remains unbounded. The pushed branch cannot set, change, or remove the limit, even with `allow_repo_commands: true`. Negative and non-integer values fail configuration loading.
 
 This is a round-count budget, not a cumulative time or token budget, a change to rereview scope, or a cancellation/custody mechanism. Other steps are unaffected.
+
+### review.rereview
+
+Optional. Leave unset for a full review each time. The only alternate value, `delta_error_only`, opts into [delta-first verification](/no-mistakes/reference/pipeline-steps/#review).
+
+### review.fix_check
+
+Optional shell command. Run one focused check after a Review fix, before rereview. With this setting the pipeline prepares dependencies before the fixer, tells it not to duplicate verification, and checks the resulting clean commit itself. A failed check parks Review. Failure to launch, or a check that leaves the worktree dirty or HEAD changed, fails the step.
+
+Both settings are pinned at Review start from the trusted default branch only, even with `allow_repo_commands: true`. Neither changes the automatic budget or the total fix limit. To pair the focused check with a single mandatory full suite on the final commit:
+
+```yaml
+review:
+  rereview: delta_error_only
+  fix_check: bun run typecheck
+gates:
+  - name: full-e2e
+    after: lint
+    command: bun run e2e
+    require_success: true
+```
+
+Keep live Test scenarios enabled. Do not duplicate the full command in Test; see [`commands.format`](#commandsformat) for formatter placement.
 
 ### review.prepare
 
@@ -555,7 +581,7 @@ review:
   prepare: true
 ```
 
-Opts the Review fixer into running `commands.prepare` before its first fix turn, so the focused verification the fix prompt asks for can start in a run worktree that otherwise holds tracked files only. It is lazy: a clean review, or one that parks without a fix, never prepares. Uses the same successful-worktree receipt, cleanup/restoration, failure reporting, and recovery behavior as `test.prepare` and configured Test/Lint/Format; later fix turns and later configured commands do not install again. An empty `commands.prepare` remains a no-op. A preparation failure stops the Review step before the fixer launches and never records successful preparation.
+Opts the Review fixer into running `commands.prepare` before its first fix turn, so the focused verification the fix prompt asks for can start in a run worktree that otherwise holds tracked files only. It is lazy: a clean review, or one that parks without a fix, never prepares. Follows the reuse and cleanup rules for [`commands.prepare`](#commandsprepare). An empty `commands.prepare` remains a no-op. A preparation failure stops the Review step before the fixer launches and never records successful preparation.
 
 The trigger always comes from the trusted default branch; pushed-branch text cannot enable it. The executable `commands.prepare` value separately follows the existing `allow_repo_commands` policy.
 
@@ -649,7 +675,7 @@ Extra repository-declared checks that run inside the pipeline, in addition to th
 
 | | |
 |---|---|
-| Type | `object[]` with `name` (`string`), `after` (`string`), and `command` (`string`) |
+| Type | `object[]` with `name` (`string`), `after` (`string`), and `command` (`string`), plus optional `require_success` (`boolean`, default `false`) |
 | Default | Empty (core pipeline only) |
 
 Use this for a validation pass that does not fit an existing step - a mutation-testing budget, a complexity ceiling, an architectural fitness function - so it runs before the branch is pushed rather than only in remote CI:
@@ -662,6 +688,8 @@ gates:
 ```
 
 A gate runs its command in the run worktree through the platform shell, `sh -c` on POSIX or `cmd.exe /c` on Windows. A command that ignores `NO_MISTAKES_FINDINGS_FILE` passes on exit code 0 and reports one error finding on a non-zero exit, as before. Agent gates are not supported. An entry with `instructions` fails config parsing so it cannot be mistaken for a command gate.
+
+Set `require_success: true` only on the last gate anchored after Lint. It runs before Push, after all other repository gates, even if earlier anchors appear later in YAML. The gate prepares dependencies via [`commands.prepare`](#commandsprepare) and requires exit code `0` with no warnings, errors, `ask-user`, or auto-fix-eligible findings on the exact clean publication commit. The run records success against that gate and commit, so a resume at the same commit does not repeat a green check. A parked required gate accepts only `abort`, not approve, skip, or fix. Correct the branch and run validation on the new head. A verified delivery retry carries a completed receipt only for the identical gate definition and exact head. A missing or stale receipt, including a new formatting commit at Push, prevents publication. Other gates retain their usual approval behavior.
 
 #### Structured findings
 
@@ -694,7 +722,7 @@ This uses the existing pipeline finding shape. Each finding needs a non-empty `i
 
 A report is limited to 1 MiB and 500 findings. The final encoded findings payload, including the command and log summary, must fit the portion of half the existing 1 MiB IPC frame left after the run's persisted findings and the refusal space reserved for every configured gate. The other half remains available for the envelope and other run state. JSON escaping can make the effective file cap lower than 1 MiB. A payload that cannot fit parks with one `error` finding naming its encoded size and the remaining transport budget, action `ask-user`; findings are never truncated to make a report fit. This fixed-size transport refusal omits the command summary, whose complete output remains in the gate's step log. Malformed JSON, a missing `findings` array, missing required fields, duplicate or unusable IDs, invalid severities or actions, unknown fields, and an unreadable or non-regular file also fail closed. An empty array is a valid report; an empty file opts out. The temporary directory is removed after the command is checked.
 
-Findings remain available in `axi status`, `axi logs`, and the TUI, and their IDs can be selected with `axi respond --action fix --findings <ids>`. Executor approval policy is unchanged: a zero-exit report containing only warnings or info still goes through the same approval rules as other steps. Warnings park, and an omitted action defaults to `ask-user`. A gate never starts an automatic repair, even when a reported finding says `auto-fix`.
+Findings remain available in `axi status`, `axi logs`, and the TUI. The table describes the command verdict; approval and repair depend on the gate policy below. Warnings park, and an omitted action defaults to `ask-user`.
 
 #### Placement
 
@@ -708,7 +736,7 @@ A run resolves this list once when it starts. Adding or removing a gate on the d
 
 #### Failure
 
-A failing gate parks by default. Trusted [`auto_fix.gates.<name>`](#auto_fix) can authorize bounded repairs of auto-fix-eligible findings. Any `ask-user` finding still parks the whole gate. The current exit-code-only failure is `ask-user`, so the budget has no effect until the [structured findings follow-up](https://github.com/kunchenguid/no-mistakes/issues/1027) supplies auto-fix-eligible findings.
+Except for a required final gate, a failing gate parks by default, and finding IDs can be selected with `axi respond --action fix --findings <ids>`. Trusted [`auto_fix.gates.<name>`](#auto_fix) can authorize bounded repairs of auto-fix-eligible findings. Any `ask-user` finding still parks the whole gate. An exit-code-only failure is `ask-user` and does not spend that budget.
 
 Answering that decision with `fix` is that authorization: the gate then runs a fix turn against the reported findings and the command that must exit `0` without reporting error findings, then re-runs its check. The next verdict describes the repaired worktree. Answering `approve` accepts the change as it stands.
 
@@ -716,7 +744,7 @@ Each gate keeps its own step log under the step name `gate.<anchor>.<name>`, so 
 
 Because a gate can only add a verdict, a repository that configures gates makes a pass mean *more* than the core pipeline, never less. There is no way to switch a core step off here; to skip one for a single run, use the per-run [`--skip`](/no-mistakes/reference/cli/) instead.
 
-A gate also cannot be pre-skipped: neither `--skip` nor the `no-mistakes.skip=` push option accepts a gate step name, so a pushed branch cannot switch off the maintainer's extra check before its own run starts. Answering a parked gate with `skip` stays available, like any other gate, as a decision made at the park.
+A gate also cannot be pre-skipped: neither `--skip` nor the `no-mistakes.skip=` push option accepts a gate step name, so a pushed branch cannot switch off the maintainer's extra check before its own run starts. An ordinary parked gate can still be answered with `skip`.
 
 #### Limits and validation
 
@@ -983,7 +1011,7 @@ One rule decides how every CI repair is delivered, on every CI-fix path - automa
 
 Continuity is proven when the repaired head is the run's durably review-approved commit or a descendant of it. That is the same fact the Push step's publication guard enforces, so the decision to publish and the guard that permits the push can never disagree.
 
-`revalidate_repairs` sets the intent, identically on every path:
+A [required final gate](#gates) forces revalidation from Review on every CI repair, regardless of `revalidate_repairs` or the rebase shortcuts below. Otherwise, `revalidate_repairs` sets the intent identically on every path:
 
 - **`false` (default)** asks to publish when it is safe to. A repair that builds on the reviewed head - the ordinary case, where the fix agent adds a commit - is committed and published immediately through the same guarded path the [Push step](/no-mistakes/reference/pipeline-steps/#push) uses (review-approved-head continuity, that step's own remote-safety decision, remote verification, and the durable push binding all still apply), and the CI monitor keeps watching the same run for the new head. One repair costs one agent round.
 - **`true`** asks for revalidation outright: every repair is kept local, the run's review approval is revoked, and validation restarts at Review so the repaired head re-passes Review, Test, Document, and Lint before Push republishes it.
@@ -1144,7 +1172,7 @@ A merge-conflict repair, or a [`ci.rebase_behind`](#cirebase_behind) rebase, rew
 
 Every faster path fails closed to `full` when any part of its proof does not hold, including any git error. Neither has an effect when:
 
-- [`ci.revalidate_repairs`](#cirevalidate_repairs) is `true`.
+- Full [CI repair revalidation](#cirevalidate_repairs) is required.
 - The run has a repository [gate](#gates) anchored `after: review`.
 - For `review`: the rebased head does not contain the rebase target, the run has no published head or review approval, a carried Test restart is still pending, or Test was approved over an unresolved condition (a carry would hide it).
 
@@ -1344,7 +1372,7 @@ test:
 # commands.test remains unset: Test is agent-driven.
 ```
 
-Opts agent-only Test into running `commands.prepare` before its first agent turn (including a repair turn). Uses the same successful-worktree receipt, cleanup/restoration, failure reporting, and recovery behavior as configured Test/Lint/Format; later configured commands do not install again. A new worktree prepares separately. Existing dependencies or an agent's claim that installation succeeded do not count as managed preparation. An empty `commands.prepare` remains a no-op, and configured `commands.test` retains its existing preparation behavior.
+Opts agent-only Test into running `commands.prepare` before its first agent turn (including a repair turn). Follows the reuse and cleanup rules for [`commands.prepare`](#commandsprepare). A new worktree prepares separately. Existing dependencies or an agent's claim that installation succeeded do not count as managed preparation. An empty `commands.prepare` remains a no-op, and configured `commands.test` retains its existing preparation behavior.
 
 This is **eager**, not on-demand: opted-in repositories pay setup cost even when the evidence agent subsequently reports `no-surface`. Leave it off to retain lazy command-only preparation. Preparation does not replace fresh Test evidence or change verdict/approval policy. Failures stop Test before the agent launches and never record successful preparation.
 
