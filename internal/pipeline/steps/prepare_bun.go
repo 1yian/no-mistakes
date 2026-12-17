@@ -133,5 +133,5 @@ func (b *bunPreparation) install(sctx *pipeline.StepContext, cmd string) (string
 	}
 	child := *sctx
 	child.Env = append(append([]string(nil), sctx.Env...), "BUN_INSTALL_CACHE_DIR="+dir)
-	return runRepositoryCommand(&child, "prepare", cmd)
+	return runRepositoryCommand(&child, "prepare", cmd+" --force")
 }

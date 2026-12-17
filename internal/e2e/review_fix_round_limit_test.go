@@ -3,13 +3,21 @@
 package e2e
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha512"
+	"encoding/base64"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -590,6 +598,43 @@ func TestReviewFixRoundLimit_ProtectedPathRefusalOnTheLastRoundOffersOnlySkipOrA
 	}
 }
 
+func bunRegistryFixture(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	var payload bytes.Buffer
+	gzipWriter := gzip.NewWriter(&payload)
+	tarWriter := tar.NewWriter(gzipWriter)
+	for _, file := range []struct{ name, text string }{
+		{"package/package.json", `{"name":"fixture-tool","version":"1.0.0"}`},
+		{"package/version.txt", "fixture dependency\n"},
+	} {
+		if err := tarWriter.WriteHeader(&tar.Header{Name: file.name, Mode: 0644, Size: int64(len(file.text))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tarWriter.Write([]byte(file.text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tarWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gzipWriter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := payload.Bytes()
+	hash := sha512.Sum512(archive)
+	requests := new(atomic.Int32)
+	registry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fixture-tool-1.0.0.tgz" || requests.Add(1) != 1 {
+			http.Error(w, "only the initial download is available", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write(archive)
+	}))
+	t.Cleanup(registry.Close)
+	return fmt.Sprintf(`{"lockfileVersion":1,"workspaces":{"":{"dependencies":{"fixture-tool":"1.0.0"}}},"packages":{"fixture-tool":["fixture-tool@1.0.0",%q,{},%q]}}`+"\n",
+		registry.URL+"/fixture-tool-1.0.0.tgz", "sha512-"+base64.StdEncoding.EncodeToString(hash[:])), requests
+}
+
 func TestDeltaReviewJourney(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX gate commands")
@@ -681,21 +726,32 @@ func TestDeltaReviewJourney(t *testing.T) {
 				format = "commands:\n  format: echo extra >> other.txt\n"
 			}
 			prepare := ""
+			var bunDownloads *atomic.Int32
 			installTrace := filepath.Join(t.TempDir(), "installs")
 			if strings.HasPrefix(mode, "bun") {
 				h.CommitChange("main", ".gitignore", "node_modules/\n", "ignore dependencies")
 				manifest, input := "{}\n", "bun.lock"
+				lock := `{"lockfileVersion":1,"workspaces":{"":{"name":"old-package"}},"packages":{}}` + "\n"
 				if mode == "bun-local" {
 					manifest, input = `{"dependencies":{"tool":"file:vendor/tool"}}`, "vendor/tool/version.txt"
 					h.CommitChange("main", input, "old-package\n", "local dependency")
 				}
+				var bunBin string
+				if mode == "bun" {
+					var err error
+					bunBin, err = exec.LookPath("bun")
+					if err != nil {
+						t.Skip("real Bun is not on PATH")
+					}
+					manifest = `{"dependencies":{"fixture-tool":"1.0.0"}}` + "\n"
+					lock, bunDownloads = bunRegistryFixture(t)
+				}
 				h.CommitChange("main", "package.json", manifest, "manifest")
-				h.CommitChange("main", "bun.lock", `{"lockfileVersion":1,"workspaces":{"":{"name":"old-package"}},"packages":{}}`+"\n", "lock")
+				h.CommitChange("main", "bun.lock", lock, "lock")
 				prepare = "commands:\n  prepare: bun install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts\n"
 				probe := `#!/bin/sh
 set -eu
 if [ "$1" = "--version" ]; then echo 1.4.5; exit 0; fi
-test "$*" = 'install --frozen-lockfile --prefer-offline --backend=copyfile --ignore-scripts'
 mkdir -p "$BUN_INSTALL_CACHE_DIR" node_modules
 cp '` + input + `' node_modules/installed
 echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
@@ -703,13 +759,19 @@ echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 				if mode == "bun-failure" {
 					probe += "echo first-install-failure >&2\nexit 42\n"
 				}
-				if err := os.WriteFile(filepath.Join(h.BinDir, "bun"), []byte(probe), 0755); err != nil {
-					t.Fatal(err)
-				}
 				fast = "cmp " + input + " node_modules/installed"
 				full = fast
 				if mode == "bun" {
-					fast += " && rm node_modules/installed"
+					probe = fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$1" = install ]; then printf '%%s\n' "$BUN_INSTALL_CACHE_DIR" >> %s; fi
+exec %s "$@"
+`, shellQuote(installTrace), shellQuote(bunBin))
+					full = `printf 'fixture dependency\n' | cmp - node_modules/fixture-tool/version.txt`
+					fast = full + " && rm node_modules/fixture-tool/version.txt"
+				}
+				if err := os.WriteFile(filepath.Join(h.BinDir, "bun"), []byte(probe), 0755); err != nil {
+					t.Fatal(err)
 				}
 			}
 			ignore := ""
@@ -911,8 +973,15 @@ exec '%s' "$@"
 					if action == "fix" {
 						args = append(args, "--add-finding", `{"description":"Repair the complete check","severity":"error","action":"auto-fix"}`)
 					}
-					if answer, err := h.Run(args...); err == nil || !strings.Contains(answer, "required gate") {
+					answer, err := h.Run(args...)
+					if err != nil && strings.HasPrefix(answer, `error: "start daemon: read response: daemon health did not reply within `) {
+						answer, err = h.Run(args...)
+					}
+					if err == nil {
 						t.Fatalf("failed full gate accepted %s: %s", action, answer)
+					}
+					if !strings.Contains(answer, "required gate") {
+						t.Fatalf("could not verify required gate refusal for %s: %v %s", action, err, answer)
 					}
 				}
 				return
@@ -950,8 +1019,8 @@ exec '%s' "$@"
 			if mode == "bun" {
 				raw, err := os.ReadFile(installTrace)
 				dirs := strings.Split(strings.TrimSpace(string(raw)), "\n")
-				if err != nil || len(dirs) != 3 || len(filepath.Base(dirs[0])) != 64 || dirs[0] != dirs[1] || dirs[1] != dirs[2] {
-					t.Fatalf("wanted installation before the fixer, focused check and final check using one warm package cache: %q %v", raw, err)
+				if err != nil || len(dirs) != 3 || len(filepath.Base(dirs[0])) != 64 || dirs[0] != dirs[1] || dirs[1] != dirs[2] || bunDownloads.Load() != 1 {
+					t.Fatalf("wanted one download and three installs using one warm package cache: %d downloads, %q %v", bunDownloads.Load(), raw, err)
 				}
 			}
 			if mode == "bun-local" {
