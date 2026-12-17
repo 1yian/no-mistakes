@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/config"
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/git"
 	"github.com/kunchenguid/no-mistakes/internal/ipc"
@@ -18,7 +19,7 @@ func CanContinueReviewCoverage(step types.StepName, payload string) bool {
 		return false
 	}
 	findings, err := types.ParseFindingsJSON(payload)
-	return err == nil && validCoverageRecordShape(findings)
+	return err == nil && validCoverageRecordShape(findings, findings.ReviewCoverageScope != nil && findings.ReviewCoverageScope.ExactPaths)
 }
 
 func (e *Executor) validateCoverageBinding(bindings []*ipc.CoverageBinding) (*db.StepRound, error) {
@@ -43,10 +44,16 @@ func (e *Executor) validateCoverageBinding(bindings []*ipc.CoverageBinding) (*db
 	}
 	round := rounds[len(rounds)-1]
 	trusted := ""
+	var defaults config.ReviewFixPolicy
 	if e.config != nil {
 		trusted = e.config.TrustedConfigSHA
+		defaults = e.config.Review.ReviewFixPolicy
 	}
-	if _, err := RetainedReviewCoverage(round, run, step.ID, trusted); err != nil {
+	policy, err := e.pinReviewFixPolicy(step.ID, defaults)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := RetainedReviewCoverage(round, run, step.ID, trusted, policy.Rereview == config.DeltaErrorOnly); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(e.runContext(context.Background()), 5*time.Second)
@@ -65,7 +72,7 @@ func (e *Executor) validateCoverageBinding(bindings []*ipc.CoverageBinding) (*db
 // RetainedReviewCoverage validates persisted evidence, never caller-supplied
 // coverage. The concrete review step also compares the current trusted paths
 // and resolved merge base before it asks an agent to complete the remainder.
-func RetainedReviewCoverage(round *db.StepRound, run *db.Run, stepID, trusted string) (types.Findings, error) {
+func RetainedReviewCoverage(round *db.StepRound, run *db.Run, stepID, trusted string, exact bool) (types.Findings, error) {
 	refuse := func() (types.Findings, error) {
 		return types.Findings{}, fmt.Errorf("coverage continuation requires a valid stored same-run/head/base/trusted-scope record")
 	}
@@ -73,7 +80,7 @@ func RetainedReviewCoverage(round *db.StepRound, run *db.Run, stepID, trusted st
 		return refuse()
 	}
 	findings, err := types.ParseFindingsJSON(*round.FindingsJSON)
-	if err != nil || !validCoverageRecordShape(findings) {
+	if err != nil || !validCoverageRecordShape(findings, exact) {
 		return refuse()
 	}
 	scope := findings.ReviewCoverageScope
@@ -83,10 +90,10 @@ func RetainedReviewCoverage(round *db.StepRound, run *db.Run, stepID, trusted st
 	return findings, nil
 }
 
-func ReviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool {
+func ReviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string, exact bool) bool {
 	allowed := make(map[string]bool, len(reviewablePaths))
 	for _, candidate := range reviewablePaths {
-		normalized := normalizeCoveredPath(candidate)
+		normalized := ReviewPathKey(candidate, exact)
 		if normalized == "" {
 			return false
 		}
@@ -94,7 +101,7 @@ func ReviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool 
 	}
 	covered := make(map[string]bool, len(reviewedPaths))
 	for _, reviewed := range reviewedPaths {
-		normalized := normalizeCoveredPath(reviewed)
+		normalized := ReviewPathKey(reviewed, exact)
 		if normalized == "" || !allowed[normalized] {
 			return false
 		}
@@ -108,16 +115,14 @@ func ReviewedPathsCoverReviewable(reviewedPaths, reviewablePaths []string) bool 
 	return true
 }
 
-func validCoverageRecordShape(findings types.Findings) bool {
+func validCoverageRecordShape(findings types.Findings, exact bool) bool {
 	scope := findings.ReviewCoverageScope
 	if len(findings.Items) != 0 || scope == nil || scope.Version != 1 || scope.RunID == "" || scope.StepResultID == "" || scope.HeadSHA == "" || scope.RunBaseSHA == "" || scope.BaseSHA == "" || scope.TrustedConfigSHA == "" || len(scope.Paths) == 0 {
 		return false
 	}
-	// Compare by cleaned path, as Review does, so a clean partial round that
-	// recorded "./x" against a scope of "x" can still continue.
 	paths := make(map[string]bool, len(scope.Paths))
 	for _, name := range scope.Paths {
-		normalized := normalizeCoveredPath(name)
+		normalized := ReviewPathKey(name, exact)
 		if normalized == "" || paths[normalized] {
 			return false
 		}
@@ -125,7 +130,7 @@ func validCoverageRecordShape(findings types.Findings) bool {
 	}
 	reviewed := make(map[string]bool, len(findings.ReviewedPaths))
 	for _, name := range findings.ReviewedPaths {
-		normalized := normalizeCoveredPath(name)
+		normalized := ReviewPathKey(name, exact)
 		if normalized == "" || !paths[normalized] {
 			return false
 		}

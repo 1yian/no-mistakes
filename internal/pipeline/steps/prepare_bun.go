@@ -15,9 +15,7 @@ import (
 )
 
 type bunPreparation struct {
-	key     string
-	modules string
-	shared  bool
+	key string
 }
 
 var bunRegistrySpec = regexp.MustCompile(`^[A-Za-z0-9*~^<>=|.+ -]+$`)
@@ -29,7 +27,7 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 	if info, err := os.Lstat(modules); !os.IsNotExist(err) && (err != nil || !info.IsDir()) {
 		return nil, fmt.Errorf("node_modules must be a private directory")
 	}
-	cold := &bunPreparation{modules: modules}
+	cold := &bunPreparation{}
 	inputs := []string{"package.json", "bun.lock", "bun.lockb", ".npmrc", "bunfig.toml", "patches"}
 	for _, name := range inputs {
 		info, err := os.Lstat(filepath.Join(sctx.WorkDir, name))
@@ -80,7 +78,9 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 		return cold, nil
 	}
 	trusted, err := tree(sctx.Config.TrustedConfigSHA)
-	share := err == nil && trusted == head && isFullGitObjectID(sctx.Config.TrustedConfigSHA)
+	if err != nil || trusted != head || !isFullGitObjectID(sctx.Config.TrustedConfigSHA) {
+		return cold, nil
+	}
 	dirty, err := git.Run(sctx.Ctx, sctx.WorkDir, append([]string{"status", "--porcelain", "--ignored", "--"}, inputs...)...)
 	if err != nil || dirty != "" {
 		return cold, nil
@@ -100,12 +100,7 @@ func planBunPreparation(sctx *pipeline.StepContext) (*bunPreparation, error) {
 		return nil, fmt.Errorf("cannot determine Bun version (exit %d): %v", status, err)
 	}
 	key := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join([]string{sctx.Repo.ID, runtime.GOOS, runtime.GOARCH, strings.TrimSpace(version), head}, "\x00"))))
-	return &bunPreparation{key: key, modules: modules, shared: share}, nil
-}
-
-func (b *bunPreparation) installed() bool {
-	info, err := os.Lstat(b.modules)
-	return err == nil && info.IsDir()
+	return &bunPreparation{key: key}, nil
 }
 
 func (b *bunPreparation) install(sctx *pipeline.StepContext, cmd string) (string, int, error) {
@@ -117,7 +112,7 @@ func (b *bunPreparation) install(sctx *pipeline.StepContext, cmd string) (string
 		return "", -1, fmt.Errorf("private Bun cache must be a directory")
 	}
 	var dir string
-	if b.shared {
+	if b.key != "" {
 		candidate := filepath.Join(root, b.key)
 		if info, err := os.Lstat(candidate); os.IsNotExist(err) || (err == nil && info.IsDir()) {
 			dir = candidate
@@ -138,9 +133,5 @@ func (b *bunPreparation) install(sctx *pipeline.StepContext, cmd string) (string
 	}
 	child := *sctx
 	child.Env = append(append([]string(nil), sctx.Env...), "BUN_INSTALL_CACHE_DIR="+dir)
-	out, code, err := runRepositoryCommand(&child, "prepare", cmd)
-	if err == nil && code == 0 && !b.installed() {
-		err = fmt.Errorf("Bun did not produce a private node_modules directory")
-	}
-	return out, code, err
+	return runRepositoryCommand(&child, "prepare", cmd)
 }

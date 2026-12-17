@@ -307,6 +307,7 @@ type WithdrawnFinding struct {
 // ReviewCoverageScope is pipeline-written provenance for retained coverage.
 // Agent output never supplies authority for this record.
 type ReviewCoverageScope struct {
+	ExactPaths       bool     `json:"exact_paths,omitempty"`
 	Version          int      `json:"version"`
 	RunID            string   `json:"run_id"`
 	StepResultID     string   `json:"step_result_id"`

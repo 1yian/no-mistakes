@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kunchenguid/no-mistakes/internal/eval"
 	"github.com/kunchenguid/no-mistakes/internal/types"
 )
 
@@ -593,7 +594,7 @@ func TestDeltaReviewJourney(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses POSIX gate commands")
 	}
-	for _, mode := range []string{"green", "fallback", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "bun", "bun-local", "bun-failure", "extra-error", "delivery-retry"} {
+	for _, mode := range []string{"green", "fallback", "same-file", "fast-failure", "full-failure", "post-format", "mixed", "omitted", "space-coverage", "note-identity", "bun", "bun-local", "bun-failure", "extra-error", "delivery-retry"} {
 		t.Run(mode, func(t *testing.T) {
 			agent := fixRoundLimitScenario(t, true)
 			raw, err := os.ReadFile(agent)
@@ -622,7 +623,9 @@ func TestDeltaReviewJourney(t *testing.T) {
           file: other.txt
           description: "Deliberate fallback"
           action: auto-fix
-      summary: "rereview private fallback rationale"`, 1)
+      summary: "rereview private fallback rationale"
+      tested: ["checked private fallback rationale"]
+      testing_summary: "testing private fallback rationale"`, 1)
 			}
 			if mode == "extra-error" {
 				scenario = strings.Replace(string(raw), "id: still-broken", "id: current-service-error", 1)
@@ -638,15 +641,18 @@ func TestDeltaReviewJourney(t *testing.T) {
 			if mode == "fallback" {
 				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, "new: "+fmt.Sprintf("%q", "fixed\n"+strings.Repeat("large follow-up ", 3000)+"\nend\n"), 1)
 			}
-			if mode == "bun" || mode == "bun-local" {
-				path, old := "bun.lock", "old-package"
-				if mode == "bun-local" {
-					path, old = "vendor/tool/version.txt", "old-package"
-				}
-				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, fmt.Sprintf(`new: "fixed\nend\n"
-      - path: %s
-        old: %q
-        new: "new-package"`, path, old), 1)
+			if mode == "bun-local" {
+				scenario = strings.Replace(scenario, `new: "fixed\nend\n"`, `new: "fixed\nend\n"
+      - path: vendor/tool/version.txt
+        old: "old-package"
+        new: "new-package"`, 1)
+			}
+			if mode == "space-coverage" {
+				scenario = strings.Replace(scenario, `summary: "rereview"`, `reviewed_paths: [.no-mistakes.yaml, other.txt, service.txt]
+      summary: rereview`, 1)
+			}
+			if mode == "note-identity" {
+				scenario = strings.Replace(scenario, "file: other.txt", `file: "private fallback rationale"`, 1)
 			}
 			if mode == "omitted" {
 				scenario = strings.Replace(scenario, `summary: "rereview"`, "reviewed_paths: [other.txt]\n      summary: rereview", 1)
@@ -702,6 +708,9 @@ echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 				}
 				fast = "cmp " + input + " node_modules/installed"
 				full = fast
+				if mode == "bun" {
+					fast += " && rm node_modules/installed"
+				}
 			}
 			ignore := ""
 			if mode == "green" {
@@ -710,6 +719,10 @@ echo "$BUN_INSTALL_CACHE_DIR" >> '` + installTrace + `'
 			budget, autoFix := 1, ""
 			if mode == "extra-error" {
 				budget, autoFix = 2, "auto_fix:\n  review: 3\n"
+			}
+			earlierGate := ""
+			if mode == "green" {
+				earlierGate = "  - name: earlier\n    after: review\n    command: 'true'\n"
 			}
 			h.setTrustedConfig(ignore+prepare+autoFix+fmt.Sprintf(`allow_repo_commands: true
 no_ci: true
@@ -722,7 +735,7 @@ gates:
     after: lint
     require_success: true
     command: echo full $(git rev-parse HEAD) >> '%s'; %s
-`, budget, events, fast, events, full), "trusted checks")
+`, budget, events, fast, events, full)+earlierGate, "trusted checks")
 			parent := "https://github.com/example/no-mistakes.git"
 			fork := "https://github.com/example-fork/no-mistakes.git"
 			forkDir := filepath.Join(t.TempDir(), "fork.git")
@@ -767,6 +780,9 @@ exec '%s' "$@"
 			branch := "feature/delta-" + mode
 			h.startFeature(branch)
 			h.CommitChange(branch, "other.txt", "deliberate\n", "fallback")
+			if mode == "space-coverage" {
+				h.CommitChange(branch, "service.txt ", "separate Git path\n", "add whitespace path")
+			}
 			if mode == "green" {
 				h.CommitChange(branch, "excluded.txt", "private fixture before\n", "add ignored fixture")
 			}
@@ -794,6 +810,15 @@ exec '%s' "$@"
 				log, _ := h.Run("axi", "logs", "--step", "review", "--full")
 				if readErr != nil || len(strings.Fields(string(installs))) != 1 || run.Status != types.RunFailed || h.fixerTurns() != 0 || !strings.Contains(log, "first-install-failure") {
 					t.Fatalf("failed warm install must surface once, before invoking the fixer: state=%s installs=%q log=%s", run.Status, installs, log)
+				}
+				return
+			}
+			if mode == "note-identity" {
+				run := h.WaitForRun(branch, 30*time.Second)
+				trace, readErr := os.ReadFile(events)
+				reason := deref(run.Error)
+				if readErr != nil || run.Status != types.RunFailed || !strings.Contains(reason, "overlaps an output identity") || strings.Contains(reason, "private fallback rationale") || len(strings.Fields(string(trace))) != 2 {
+					t.Fatalf("ambiguous identity must fail before the full check without echoing the value: %s %s %s %v", run.Status, reason, trace, err)
 				}
 				return
 			}
@@ -834,6 +859,22 @@ exec '%s' "$@"
 			}
 			calls := strings.Fields(string(trace))
 			switch mode {
+			case "space-coverage":
+				if len(calls) != 2 || !strings.Contains(axiStatus(t, h), "complete-coverage") {
+					t.Fatalf("omitting the whitespace-distinct path must park with a continuation: %s %v %s", trace, err, out)
+				}
+				if reply, err := h.Run("axi", "respond", "--action", "approve"); err == nil || !strings.Contains(reply, "complete coverage") {
+					t.Fatalf("approval accepted aliased paths: %v %s", err, reply)
+				}
+				before, _ := findStep(h.ActiveRun(branch).Steps, types.StepReview)
+				if reply, err := h.Run("axi", "respond", "--action", "complete-coverage"); err != nil || !strings.Contains(axiStatus(t, h), "complete-coverage") {
+					t.Fatalf("continuation should remain parked when the exact path still is not covered: %v %s", err, reply)
+				}
+				after, _ := findStep(h.ActiveRun(branch).Steps, types.StepReview)
+				if after.LatestRoundID == before.LatestRoundID || !strings.Contains(deref(after.FindingsJSON), "Check the fallback later") {
+					t.Fatalf("continuation must record a new coverage round without losing the disclosure: %+v", after)
+				}
+				return
 			case "mixed", "same-file", "fast-failure", "omitted":
 				want := map[string]string{"mixed": "Which product behavior?", "same-file": "Service is broken", "omitted": "Service is broken", "fast-failure": "review.fix_check failed"}[mode]
 				if len(calls) != 2 || calls[0] != "fast" || !strings.Contains(axiStatus(t, h), want) {
@@ -909,15 +950,15 @@ exec '%s' "$@"
 			if mode == "bun" {
 				raw, err := os.ReadFile(installTrace)
 				dirs := strings.Split(strings.TrimSpace(string(raw)), "\n")
-				if err != nil || len(dirs) != 2 || len(filepath.Base(dirs[0])) != 64 || !strings.HasPrefix(filepath.Base(dirs[1]), "cold-") {
-					t.Fatalf("wanted trusted warm package cache then a single cold preparation after lock change: %q %v", raw, err)
+				if err != nil || len(dirs) != 3 || len(filepath.Base(dirs[0])) != 64 || dirs[0] != dirs[1] || dirs[1] != dirs[2] {
+					t.Fatalf("wanted installation before the fixer, focused check and final check using one warm package cache: %q %v", raw, err)
 				}
 			}
 			if mode == "bun-local" {
 				raw, err := os.ReadFile(installTrace)
 				dirs := strings.Fields(string(raw))
 				if err != nil || len(dirs) < 3 {
-					t.Fatalf("local dependency preparation must not reuse a receipt: %q %v", raw, err)
+					t.Fatalf("local dependency must reinstall before each check: %q %v", raw, err)
 				}
 				for _, dir := range dirs {
 					if !strings.HasPrefix(filepath.Base(dir), "cold-") {
@@ -940,16 +981,51 @@ exec '%s' "$@"
 					t.Fatalf("capture published review: %v %s", err, reply)
 				}
 				paths, _ := filepath.Glob(filepath.Join(h.NMHome, "eval", "cases", "*", "original", "rounds.json"))
-				var foundDisclosure bool
+				var foundDisclosure, foundTesting bool
 				for _, path := range paths {
 					raw, err := os.ReadFile(path)
 					if err != nil || strings.Contains(string(raw), "private fallback rationale") {
 						t.Fatalf("portable review leaked its private note: %v %s", err, raw)
 					}
 					foundDisclosure = foundDisclosure || strings.Contains(string(raw), "Check the fallback later")
+					foundTesting = foundTesting || strings.Contains(string(raw), "testing [private note removed]") && strings.Contains(string(raw), "checked [private note removed]")
 				}
-				if !foundDisclosure {
-					t.Fatal("portable review did not capture the surviving disclosure")
+				if !foundDisclosure || !foundTesting {
+					t.Fatal("expected the surviving disclosure and sanitized testing prose")
+				}
+				if err := os.WriteFile(agent, []byte(strings.ReplaceAll(scenario, "private fallback rationale", "synthetic replay text")), 0600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("FAKEAGENT_FIXTURE", "")
+				priorInvocations := len(h.AgentInvocations())
+				store, err := eval.Open(filepath.Join(h.NMHome, "eval"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer store.Close()
+				for _, policy := range []string{"full", "delta_error_only"} {
+					_, results, err := eval.Replay(t.Context(), store, eval.ReplayOptions{Set: "all", Candidate: eval.Candidate{Agent: types.AgentClaude, Model: "fixture"}, Repeats: 1, Rereview: policy})
+					if err != nil {
+						t.Fatalf("%s fixture replay: %v: %+v", policy, err, results)
+					}
+					var followup bool
+					for _, result := range results {
+						if !strings.Contains(result.FindingsJSON, "Check the fallback later") {
+							continue
+						}
+						followup = true
+						if repeat := strings.Contains(result.FindingsJSON, "Deliberate fallback"); repeat != (policy == "full") {
+							t.Fatalf("%s replay did not honor its decline policy: %s", policy, result.FindingsJSON)
+						}
+					}
+					if !followup {
+						t.Fatalf("%s did not replay the captured follow-up: %+v", policy, results)
+					}
+				}
+				for _, inv := range h.AgentInvocations()[priorInvocations:] {
+					if strings.Contains(inv.Prompt, "private fallback rationale") {
+						t.Fatal("private note reached a replay agent")
+					}
 				}
 			}
 			t.Logf("published %s; checks: %s", run.HeadSHA, trace)

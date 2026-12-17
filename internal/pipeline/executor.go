@@ -1414,7 +1414,7 @@ func reviewAwareApprovalRefusal(step types.StepName, findings string, sctx *Step
 	if step == types.StepReview && sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly {
 		parsed, err := types.ParseFindingsJSON(findings)
 		scope := parsed.ReviewCoverageScope
-		if err != nil || scope == nil || scope.Version != 1 || scope.RunID != sctx.Run.ID || scope.StepResultID != sctx.StepResultID || candidate == "" || candidate != sctx.Run.HeadSHA || scope.HeadSHA != candidate || scope.RunBaseSHA != sctx.Run.BaseSHA || scope.TrustedConfigSHA != sctx.Config.TrustedConfigSHA || !ReviewedPathsCoverReviewable(parsed.ReviewedPaths, scope.Paths) {
+		if err != nil || scope == nil || scope.Version != 1 || scope.RunID != sctx.Run.ID || scope.StepResultID != sctx.StepResultID || candidate == "" || candidate != sctx.Run.HeadSHA || scope.HeadSHA != candidate || scope.RunBaseSHA != sctx.Run.BaseSHA || scope.TrustedConfigSHA != sctx.Config.TrustedConfigSHA || !ReviewedPathsCoverReviewable(parsed.ReviewedPaths, scope.Paths, true) {
 			return "cannot approve Review without complete coverage of the current head"
 		}
 	}
@@ -1879,7 +1879,7 @@ rounds:
 					writeLog(fmt.Sprintf("answers retracted finding %s: %s", w.ID, safeurl.RedactText(reason)))
 				}
 			}
-			outstandingFindings = resolveVerifiedFindingsJSON(outstandingFindings, pendingVerificationIDs, outcome.ReviewedPaths, outcome.ReviewablePaths, verificationFindings)
+			outstandingFindings = resolveVerifiedFindingsJSON(outstandingFindings, pendingVerificationIDs, outcome.ReviewedPaths, outcome.ReviewablePaths, verificationFindings, sctx.ReviewPolicy.Rereview == config.DeltaErrorOnly, outcome.ReviewOriginalReports)
 			pendingVerificationIDs = retainFindingIDs(outstandingFindings, pendingVerificationIDs)
 			selectedOutstandingIDs = retainFindingIDs(outstandingFindings, selectedOutstandingIDs)
 			effectiveFindings = mergeOutstandingFindingsJSON(outstandingFindings, roundFindings, outcome.ReviewedPaths)

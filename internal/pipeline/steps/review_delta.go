@@ -52,7 +52,7 @@ func reviewDisposition(items []Finding, protected []string) (blocking, disclosed
 	for _, item := range items {
 		ordinary := item.Source != types.FindingSourceUser && (item.Action == types.ActionAutoFix || item.Action == types.ActionNoOp) && (item.Severity == types.FindingSeverityInfo || item.Severity == types.FindingSeverityWarning)
 		for _, pattern := range protected {
-			if matchIgnorePattern(normalizeReviewedPath(item.File), pattern) {
+			if matchIgnorePattern(pipeline.ReviewPathKey(item.File, true), pattern) {
 				ordinary = false
 				item.Action = types.ActionAskUser
 				break
@@ -88,7 +88,7 @@ func deltaReviewSection(sctx *pipeline.StepContext, base, head string, reviewabl
 	}
 	prior, err := types.ParseFindingsJSON(*previous.FindingsJSON)
 	scope := prior.ReviewCoverageScope
-	if err != nil || scope == nil || scope.Version != 1 || scope.RunID != sctx.Run.ID || scope.StepResultID != sctx.StepResultID || scope.HeadSHA != start || scope.BaseSHA != base || scope.RunBaseSHA != sctx.Run.BaseSHA || scope.TrustedConfigSHA != sctx.Config.TrustedConfigSHA || len(scope.Paths) == 0 || !pipeline.ReviewedPathsCoverReviewable(prior.ReviewedPaths, scope.Paths) {
+	if err != nil || scope == nil || scope.Version != 1 || scope.RunID != sctx.Run.ID || scope.StepResultID != sctx.StepResultID || scope.HeadSHA != start || scope.BaseSHA != base || scope.RunBaseSHA != sctx.Run.BaseSHA || scope.TrustedConfigSHA != sctx.Config.TrustedConfigSHA || len(scope.Paths) == 0 || !pipeline.ReviewedPathsCoverReviewable(prior.ReviewedPaths, scope.Paths, true) {
 		return ""
 	}
 	if _, err := git.Run(sctx.Ctx, sctx.WorkDir, "merge-base", "--is-ancestor", start, head); err != nil {

@@ -153,11 +153,9 @@ func publishedRunConversation(sctx *pipeline.StepContext) reviewqa.Conversation 
 			}
 			rounds = append(rounds, own...)
 		}
-		redact := reviewNoteRedactor(rounds)
-		for i := range conv.Entries {
-			entry := &conv.Entries[i]
-			entry.Question.Question = redact(entry.Question.Question)
-			entry.Reason = redact(entry.Reason)
+		conv, err = sanitizeReviewConversation(conv, reviewNoteRedactor(rounds))
+		if err != nil {
+			return reviewqa.Conversation{}
 		}
 	}
 	return conv

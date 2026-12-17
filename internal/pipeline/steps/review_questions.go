@@ -96,13 +96,17 @@ func reviewConversationReadDir(sctx *pipeline.StepContext) string {
 // had asked nothing. Absence is not failure - an off conversation, a missing
 // directory and a missing file are all ordinary empty conversations, which
 // reviewqa.Load already distinguishes.
-func loadReviewConversation(sctx *pipeline.StepContext, dir string) (reviewqa.Conversation, error) {
+func loadReviewConversation(sctx *pipeline.StepContext, dir string, redact func(string) string) (reviewqa.Conversation, error) {
 	if dir == "" {
 		return reviewqa.Conversation{}, nil
 	}
 	conv, err := reviewqa.Load(dir)
 	if err != nil {
 		return reviewqa.Conversation{}, fmt.Errorf("read the review conversation: %w", err)
+	}
+	conv, err = sanitizeReviewConversation(conv, redact)
+	if err != nil {
+		return reviewqa.Conversation{}, err
 	}
 	if sctx != nil && sctx.Log != nil {
 		for _, note := range conv.Notes {
@@ -338,7 +342,7 @@ func loadBranchReviewAnswers(sctx *pipeline.StepContext) ([]db.ReviewAnswer, boo
 // column into a primary key. The blast radius stays this store: such a
 // development database reports loudly here and is repaired by dropping the
 // table by hand, and nothing else in the application is affected.
-func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversation, redact func(string) string) {
+func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversation) {
 	if sctx == nil || sctx.DB == nil || sctx.Repo == nil || sctx.Run == nil {
 		return
 	}
@@ -351,21 +355,17 @@ func recordAnsweredQuestions(sctx *pipeline.StepContext, conv reviewqa.Conversat
 	// writing only the latest state would erase the earlier decision from the
 	// do-not-re-raise set and from the PR body.
 	for _, ask := range conv.SettledAsks() {
-		options := make([]string, len(ask.Question.Options))
-		for i, option := range ask.Question.Options {
-			options[i] = redact(option)
-		}
 		err := sctx.DB.RecordReviewAnswer(db.ReviewAnswer{
 			RepoID:     sctx.Repo.ID,
 			Branch:     branch,
 			QuestionID: ask.Question.ID,
 			RunID:      sctx.Run.ID,
 			AskOrdinal: ask.Ordinal,
-			Question:   redact(ask.Question.Question),
-			Options:    options,
-			File:       redact(ask.Question.File),
+			Question:   ask.Question.Question,
+			Options:    ask.Question.Options,
+			File:       ask.Question.File,
 			Line:       ask.Question.Line,
-			Answer:     redact(ask.Answer.Answer),
+			Answer:     ask.Answer.Answer,
 			AnsweredBy: ask.Answer.AnsweredBy,
 			AnsweredAt: ask.Answer.AnsweredAt,
 		})

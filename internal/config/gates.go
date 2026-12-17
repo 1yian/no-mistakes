@@ -70,11 +70,19 @@ func (g Gate) ProofForHead(head string) string {
 	return fmt.Sprintf("%s:%x", head, sha256.Sum256(raw))
 }
 
+func lastLintGate(gates []Gate) int {
+	for i := len(gates) - 1; i >= 0; i-- {
+		if gates[i].After == types.StepLint {
+			return i
+		}
+	}
+	return -1
+}
+
 func (c *Config) RequiredGate() *Gate {
-	if c != nil && len(c.Gates) > 0 {
-		g := &c.Gates[len(c.Gates)-1]
-		if g.RequireSuccess {
-			return g
+	if c != nil {
+		if i := lastLintGate(c.Gates); i >= 0 && c.Gates[i].RequireSuccess {
+			return &c.Gates[i]
 		}
 	}
 	return nil
@@ -118,6 +126,7 @@ func validateGates(gates []Gate) error {
 	if len(gates) > MaxGates {
 		return fmt.Errorf("gates has %d entries, at most %d are allowed", len(gates), MaxGates)
 	}
+	last := lastLintGate(gates)
 	seen := make(map[string]int, len(gates))
 	for i := range gates {
 		raw := gates[i].Name
@@ -141,7 +150,7 @@ func validateGates(gates []Gate) error {
 			return fmt.Errorf("gates[%d] (%q).after %q is not an anchorable core step; valid: %s", i, name, gate.After, gateAnchorText())
 		}
 
-		if gate.RequireSuccess && (gate.After != types.StepLint || i != len(gates)-1) {
+		if gate.RequireSuccess && (i != last) {
 			return fmt.Errorf("gates[%d].require_success requires the last gate after lint", i)
 		}
 		if strings.TrimSpace(gate.Command) == "" {

@@ -40,27 +40,30 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 		if err != nil {
 			return err
 		}
-		key += bun.key + "\n"
 	}
 	memoryKey := key
 	if bun != nil {
 		memoryKey = ""
 	}
 	return sctx.Shared.EnsurePrepared(memoryKey, func() error {
-		marker, err := preparationMarkerPath(sctx.Ctx, sctx.WorkDir)
-		if err != nil {
-			return err
-		}
-		if payload, err := os.ReadFile(marker); err == nil {
-			if string(payload) == key && (bun == nil || (bun.key != "" && bun.installed())) {
-				sctx.Log("dependencies already prepared for this worktree")
-				return nil
+		var marker string
+		if bun == nil {
+			var err error
+			marker, err = preparationMarkerPath(sctx.Ctx, sctx.WorkDir)
+			if err != nil {
+				return err
 			}
-			if err := os.Remove(marker); err != nil {
-				return fmt.Errorf("invalidate preparation marker: %w", err)
+			if payload, err := os.ReadFile(marker); err == nil {
+				if string(payload) == key {
+					sctx.Log("dependencies already prepared for this worktree")
+					return nil
+				}
+				if err := os.Remove(marker); err != nil {
+					return fmt.Errorf("invalidate preparation marker: %w", err)
+				}
+			} else if !os.IsNotExist(err) {
+				return fmt.Errorf("read preparation marker: %w", err)
 			}
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("read preparation marker: %w", err)
 		}
 
 		snapshot, err := snapshotPreparationState(sctx.Ctx, sctx.WorkDir, sctx.GateDir)
@@ -78,7 +81,7 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 			return fmt.Errorf("resolve head before preparation: %w", err)
 		}
 
-		sctx.Log(fmt.Sprintf("preparing dependencies once for this worktree: %s", prepareCmd))
+		sctx.Log(fmt.Sprintf("preparing worktree dependencies: %s", prepareCmd))
 		started := time.Now()
 		var output string
 		var exitCode int
@@ -114,7 +117,7 @@ func ensurePrepared(sctx *pipeline.StepContext, logStep types.StepName) error {
 		if err := errors.Join(commandErr, cleanupErr, restoreErr); err != nil {
 			return err
 		}
-		if bun != nil && bun.key == "" {
+		if marker == "" {
 			return nil
 		}
 		if err := os.WriteFile(marker, []byte(key), 0o600); err != nil {

@@ -5,6 +5,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/kunchenguid/no-mistakes/internal/db"
 	"github.com/kunchenguid/no-mistakes/internal/types"
@@ -555,10 +556,16 @@ func remapFindingIDsJSON(mergedRaw, selectedRaw string) string {
 	return remapped
 }
 
-// normalizeCoveredPath canonicalizes a reviewed or finding path for coverage
+// ReviewPathKey canonicalizes a reviewed or finding path for coverage
 // comparison. A mismatch (including a finding with no file at all) fails the
 // verification closed: the item simply stays outstanding.
-func normalizeCoveredPath(value string) string {
+func ReviewPathKey(value string, exact bool) string {
+	if exact {
+		if !utf8.ValidString(value) || strings.ContainsRune(value, 0) || path.IsAbs(value) || value == ".." || strings.HasPrefix(value, "../") || path.Clean(value) != value {
+			return ""
+		}
+		return value
+	}
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return ""
@@ -601,7 +608,7 @@ func normalizeCoveredPath(value string) string {
 // the recorded-decision review machinery was removed can carry such items (a
 // synthesized decision finding whose source finding had no file), and without
 // this rule a fix selection could never clear them.
-func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, reviewedPaths, reviewablePaths []string, thisRoundRaw string) string {
+func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, reviewedPaths, reviewablePaths []string, thisRoundRaw string, exact bool, originalReports []types.Finding) string {
 	if outstandingRaw == "" || len(pendingIDs) == 0 || len(reviewedPaths) == 0 {
 		return outstandingRaw
 	}
@@ -620,7 +627,7 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	}
 	reviewable := make(map[string]bool, len(reviewablePaths))
 	for _, candidate := range reviewablePaths {
-		if normalized := normalizeCoveredPath(candidate); normalized != "" {
+		if normalized := ReviewPathKey(candidate, exact); normalized != "" {
 			reviewable[normalized] = true
 		}
 	}
@@ -629,7 +636,7 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	}
 	covered := make(map[string]bool, len(reviewedPaths))
 	for _, reviewed := range reviewedPaths {
-		normalized := normalizeCoveredPath(reviewed)
+		normalized := ReviewPathKey(reviewed, exact)
 		if normalized == "" || !reviewable[normalized] {
 			return outstandingRaw
 		}
@@ -641,12 +648,13 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	fullyCovered := len(covered) == len(reviewable)
 	thisRound, _ := types.ParseFindingsJSON(thisRoundRaw)
 	thisRound.Items = append(thisRound.Items, thisRound.Disclosures...)
+	thisRound.Items = append(thisRound.Items, originalReports...)
 	reported := make(map[types.Finding]bool, len(thisRound.Items))
 	reportedFiles := make(map[string]bool, len(thisRound.Items))
 	hasUnanchoredFinding := false
 	for _, item := range thisRound.Items {
 		reported[findingKey(item)] = true
-		if normalized := normalizeCoveredPath(item.File); normalized != "" {
+		if normalized := ReviewPathKey(item.File, exact); normalized != "" {
 			reportedFiles[normalized] = true
 		} else {
 			hasUnanchoredFinding = true
@@ -656,8 +664,8 @@ func resolveVerifiedFindingsJSON(outstandingRaw string, pendingIDs []string, rev
 	thisRoundCounts := countFindingFingerprints(thisRound.Items)
 	result := types.FindingsMetadata(outstanding)
 	for _, item := range outstanding.Items {
-		file := normalizeCoveredPath(item.File)
-		if pending[item.ID] && !hasUnanchoredFinding && (covered[file] || file == "" && fullyCovered) && !hasFindingMatch(item, reported, outstandingCounts, thisRoundCounts) && !reportedFiles[file] {
+		file := ReviewPathKey(item.File, exact)
+		if pending[item.ID] && !hasUnanchoredFinding && (covered[file] || file == "" && (!exact || item.File == "") && fullyCovered) && !hasFindingMatch(item, reported, outstandingCounts, thisRoundCounts) && !reportedFiles[file] {
 			continue
 		}
 		result.Items = append(result.Items, item)

@@ -1168,7 +1168,7 @@ func TestRetractedQuestionIsNeitherPersistedNorRenderedTwice(t *testing.T) {
 		t.Fatalf("the seed did not read back as one withdrawn question: %+v", conv.Entries)
 	}
 
-	recordAnsweredQuestions(sctx, conv, reviewNoteRedactor(nil))
+	recordAnsweredQuestions(sctx, conv)
 
 	answers, _, err := sctx.DB.GetBranchReviewAnswers(sctx.Repo.ID, sctx.Run.Branch, 0)
 	if err != nil {
